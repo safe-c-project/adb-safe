@@ -33,7 +33,11 @@
 #include <thread>
 #include <unordered_map>
 
+#ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
 #include "libusb/libusb.h"
+#else
+#include <libusb-1.0/libusb.h>
+#endif
 
 using namespace std::chrono_literals;
 

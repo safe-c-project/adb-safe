@@ -18,7 +18,11 @@
 
 #include "usb_libusb.h"
 
+#ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
 #include <libusb/libusb.h>
+#else
+#include <libusb-1.0/libusb.h>
+#endif
 
 namespace libusb {
 

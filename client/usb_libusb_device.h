@@ -24,7 +24,11 @@
 #include <optional>
 #include <string>
 
+#ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
 #include "libusb/libusb.h"
+#else
+#include <libusb-1.0/libusb.h>
+#endif
 
 // A session is started when a device is connected to a workstation. It ends upon its
 // disconnection. For in-house hotplug, we generate a unique identifier based on the device
