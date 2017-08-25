@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 
 #include <string>
+#include <string.h>
 
 #include <android-base/logging.h>
 #include <android-base/stringprintf.h>
