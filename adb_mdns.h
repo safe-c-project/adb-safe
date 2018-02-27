@@ -21,6 +21,12 @@
 #include <string>
 #include <string_view>
 
+// Clang-only nullability specifiers
+#ifndef __clang__
+#define _Nonnull
+#define _Nullable
+#endif
+
 // The rules for Service Names [RFC6335] state that they may be no more
 // than fifteen characters long (not counting the mandatory underscore),
 // consisting of only letters, digits, and hyphens, must begin and end

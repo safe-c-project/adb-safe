@@ -63,6 +63,12 @@ static inline void* mempcpy(void* dst, const void* src, size_t n) {
 
 std::optional<ssize_t> network_peek(borrowed_fd fd);
 
+// Clang-only nullability specifiers
+#ifndef __clang__
+#define _Nonnull
+#define _Nullable
+#endif
+
 #ifdef _WIN32
 
 #include <ctype.h>
