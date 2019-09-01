@@ -136,9 +136,11 @@ int adb_server_main(int is_daemon, const std::string& socket_spec, const char* o
 
     init_reconnect_handler();
 
+#if ADB_MDNS
     if (mdns::is_enabled()) {
         init_mdns_transport_discovery();
     }
+#endif
 
     if (is_usb_enabled()) {
         if (is_libusb_enabled()) {
