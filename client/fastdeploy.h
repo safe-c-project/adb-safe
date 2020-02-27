@@ -16,12 +16,14 @@
 
 #pragma once
 
+#if defined(ENABLE_FASTDEPLOY)
 #include "adb_unique_fd.h"
 
 #include "fastdeploy/proto/ApkEntry.pb.h"
 
 #include <optional>
 #include <string>
+#endif
 
 enum FastDeploy_AgentUpdateStrategy {
     FastDeploy_AgentUpdateAlways,
@@ -29,6 +31,7 @@ enum FastDeploy_AgentUpdateStrategy {
     FastDeploy_AgentUpdateDifferentVersion
 };
 
+#if defined(ENABLE_FASTDEPLOY)
 void fastdeploy_set_agent_update_strategy(FastDeploy_AgentUpdateStrategy agent_update_strategy);
 int get_device_api_level();
 
@@ -37,3 +40,4 @@ unique_fd install_patch(int argc, const char** argv);
 unique_fd apply_patch_on_device(const char* output_path);
 int stream_patch(const char* apk_path, com::android::fastdeploy::APKMetaData metadata,
                  unique_fd patch_fd);
+#endif
