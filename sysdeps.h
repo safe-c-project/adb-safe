@@ -781,7 +781,7 @@ static inline int cast_handle_to_int(int fd) {
 class Process {
   public:
     constexpr explicit Process(pid_t pid) : pid_(pid) {}
-    constexpr Process(Process&& other) : pid_(std::exchange(other.pid_, -1)) {}
+    Process(Process&& other) : pid_(std::exchange(other.pid_, -1)) {}
 
     constexpr explicit operator bool() const { return pid_ >= 0; }
 
