@@ -1259,6 +1259,7 @@ bool is_usb_enabled() {
 }
 
 static bool handle_mdns_request(std::string_view service, int reply_fd) {
+#if ADB_MDNS
     if (!android::base::ConsumePrefix(&service, "mdns:")) {
         return false;
     }
@@ -1273,6 +1274,7 @@ static bool handle_mdns_request(std::string_view service, int reply_fd) {
         SendOkay(reply_fd, services_list);
         return true;
     }
+#endif
 
     return false;
 }

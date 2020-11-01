@@ -228,7 +228,9 @@ bool socket_spec_connect(unique_fd* fd, std::string_view address, int* port,
         if (tcp_host_is_local(hostname)) {
             fd->reset(network_loopback_client(port_value, SOCK_STREAM, error));
         } else {
-#if ADB_HOST
+#if !ADB_MDNS
+            fd->reset(network_connect(hostname, port_value, SOCK_STREAM, 0, error));
+#elif ADB_HOST
             // Check if the address is an mdns service we can connect to.
             if (auto mdns_info = mdns_get_connect_service_info(std::string(address.substr(4)));
                 mdns_info != std::nullopt) {

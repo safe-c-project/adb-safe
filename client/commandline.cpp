@@ -1958,6 +1958,10 @@ int adb_commandline(int argc, const char** argv) {
         ReadOrderlyShutdown(fd);
         return 0;
     } else if (!strcmp(argv[0], "mdns")) {
+#if !ADB_MDNS
+        error_exit("mdns is not supported by this version of adb.");
+#endif
+
         --argc;
         if (argc < 1) error_exit("mdns requires an argument");
         ++argv;
