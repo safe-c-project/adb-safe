@@ -180,7 +180,11 @@ bool KnownWifiHostsFile::IsKnownHost(const std::string& host) {
 
 void adb_wifi_pair_device(const std::string& host, const std::string& password,
                           std::string& response) {
+#if ADB_MDNS
     auto mdns_info = mdns_get_pairing_service_info(host);
+#else
+    auto mdns_info = std::optional<ServiceInfo>{};
+#endif
 
     if (!mdns_info.has_value()) {
         // Check the address for a valid address and port.
@@ -252,5 +256,7 @@ void adb_wifi_pair_device(const std::string& host, const std::string& password,
     GetKnownWifiHostsFile().AddKnownHost(device_guid);
 
     // Try to auto-connect.
+#if ADB_MDNS
     adb_secure_connect_by_service_name(device_guid);
+#endif
 }
