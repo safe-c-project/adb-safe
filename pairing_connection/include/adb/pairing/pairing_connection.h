@@ -18,7 +18,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/cdefs.h>
 
 #if !defined(__INTRODUCED_IN)
 #define __INTRODUCED_IN(__api_level) /* nothing */
@@ -35,7 +34,9 @@
 //
 // If both sides have authenticated, they will exchange their peer information
 // (see #PeerInfo).
-__BEGIN_DECLS
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 const uint32_t kMaxPeerInfoSize = 8192;
 struct PeerInfo {
@@ -125,4 +126,6 @@ PairingConnectionCtx* pairing_connection_server_new(const uint8_t* pswd, size_t 
 // @param ctx the PairingConnectionCtx instance to destroy. Will abort if null.
 void pairing_connection_destroy(PairingConnectionCtx* ctx) __INTRODUCED_IN(30);
 
-__END_DECLS
+#ifdef __cplusplus
+}
+#endif

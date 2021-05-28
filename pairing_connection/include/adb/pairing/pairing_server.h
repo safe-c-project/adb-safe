@@ -18,7 +18,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/cdefs.h>
 
 #include <functional>
 #include <memory>
@@ -31,7 +30,9 @@
 #define __INTRODUCED_IN(__api_level) /* nothing */
 #endif
 
-__BEGIN_DECLS
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 // PairingServerCtx is a wrapper around the #PairingConnectionCtx APIs,
 // which handles multiple client connections.
@@ -137,4 +138,6 @@ __attribute__((weak)) uint16_t pairing_server_get_port(const PairingServerCtx* c
 // up.
 __attribute__((weak)) void pairing_server_stop_listening(PairingServerCtx* ctx) __INTRODUCED_IN(37);
 
-__END_DECLS
+#ifdef __cplusplus
+}
+#endif
