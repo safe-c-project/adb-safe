@@ -450,7 +450,7 @@ bool LibUsbDevice::OpenDeviceHandle() {
 
     int rc = libusb_open(device_, &device_handle_);
     if (rc != 0) {
-        DLOG(USB) << "Unable to open device: " << GetSerial() << " :" << libusb_strerror(rc);
+        DLOG(USB) << "Unable to open device: " << GetSerial() << " :" << libusb_strerror(static_cast<libusb_error>(rc));
         return false;
     }
 
