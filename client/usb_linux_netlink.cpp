@@ -18,6 +18,8 @@
 
 #include "adb_trace.h"
 
+#include <cstring>
+
 NetlinkUdevMessage::NetlinkUdevMessage(const char* buffer, ssize_t len) {
     DLOG(USB) << "\nNetlink: NEW MESSAGE";
     if (len <= 0) {
