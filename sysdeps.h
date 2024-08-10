@@ -563,8 +563,10 @@ static inline int adb_pwrite(int fd, const void* buf, size_t len, off64_t offset
 #endif
 }
 
+#ifdef write
 #undef   write
 #define  write  ___xxx_write
+#endif
 #undef pwrite
 #define pwrite ___xxx_pwrite
 
