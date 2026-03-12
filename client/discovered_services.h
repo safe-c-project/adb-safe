@@ -17,10 +17,10 @@
 #pragma once
 
 #include <android-base/thread_annotations.h>
+#include <fmt/format.h>
 
 #include <cstdint>
 #include <cstring>
-#include <format>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -49,7 +49,7 @@ struct IPv6Address {
 
         for (size_t i = 0; i < 16; i += 2) {
             uint16_t word = (static_cast<uint16_t>(bytes[i]) << 8) | bytes[i + 1];
-            result += std::format("{:x}", word);
+            result += fmt::format("{:x}", word);
 
             if (i < 14) {
                 result += ":";
@@ -104,7 +104,7 @@ struct ServiceInfo {
         if (!v4_address.has_value()) {
             return "";
         }
-        return std::format("{}.{}.{}.{}", v4_address->bytes[0], v4_address->bytes[1],
+        return fmt::format("{}.{}.{}.{}", v4_address->bytes[0], v4_address->bytes[1],
                            v4_address->bytes[2], v4_address->bytes[3]);
     }
 

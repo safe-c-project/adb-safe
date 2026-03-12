@@ -39,6 +39,7 @@
 #include <android-base/logging.h>
 #include <android-base/stringprintf.h>
 #include <android-base/thread_annotations.h>
+#include <fmt/format.h>
 
 #include "adb.h"
 #include "transport.h"
@@ -387,7 +388,7 @@ static std::string darwinErrorToString(IOReturn result) {
         case kIOUSBUnknownPipeErr:
             return "pipe ref not recognized";
         default:
-            return std::format("unknown error ({:#x})", result);
+            return fmt::format("unknown error ({:#x})", result);
     }
 }
 

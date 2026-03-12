@@ -33,6 +33,8 @@
 #include <thread>
 #include <unordered_map>
 
+#include <fmt/format.h>
+
 #ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
 #include "libusb/libusb.h"
 #else
@@ -60,7 +62,7 @@ static void process_device(libusb_device* raw_device) {
     }
 
     if (!device->IsInitialized()) {
-        DLOG(USB) << std::format("Can't init address='{}', serial='{}'", device->GetAddress(),
+        DLOG(USB) << fmt::format("Can't init address='{}', serial='{}'", device->GetAddress(),
                                  device->GetSerial());
         return;
     }

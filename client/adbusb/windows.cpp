@@ -134,7 +134,7 @@ static std::ostream& operator<<(std::ostream& os, const USB_INTERFACE_DESCRIPTOR
 // Retrieve the last error and convert it to a string
 static std::string GetLastErrorString() {
     DWORD dwErrorCode = GetLastError();
-    return std::format("Error [{}]: {}", dwErrorCode,
+    return fmt::format("Error [{}]: {}", dwErrorCode,
                        android::base::SystemErrorCodeToString(dwErrorCode));
 }
 

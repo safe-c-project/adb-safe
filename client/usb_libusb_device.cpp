@@ -22,7 +22,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -40,6 +39,7 @@
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <android-base/thread_annotations.h>
+#include <fmt/format.h>
 
 #include "adb.h"
 #include "adb_trace.h"
@@ -246,8 +246,8 @@ bool LibUsbDevice::FindAdbInterface() {
             const uint8_t endpoint_addr = endpoint_desc.bEndpointAddress;
             const uint8_t endpoint_attr = endpoint_desc.bmAttributes;
             DLOG(USB) << "Scanning endpoint=" << endpoint_num
-                      << ", addr=" << std::format("{:#02x}", endpoint_addr)
-                      << ", attr=" << std::format("{:#02x}", endpoint_attr);
+                      << ", addr=" << fmt::format("{:#02x}", endpoint_addr)
+                      << ", attr=" << fmt::format("{:#02x}", endpoint_attr);
 
             const uint8_t transfer_type = endpoint_attr & LIBUSB_TRANSFER_TYPE_MASK;
 
@@ -299,8 +299,8 @@ bool LibUsbDevice::FindAdbInterface() {
     read_endpoint_ = bulk_in;
 
     DLOG(USB) << "Found ADB interface=" << interface_num_
-              << " bulk_in=" << std::format("{:#02x}", bulk_in)
-              << " bulk_out=" << std::format("{:#02x}", bulk_out);
+              << " bulk_in=" << fmt::format("{:#02x}", bulk_in)
+              << " bulk_out=" << fmt::format("{:#02x}", bulk_out);
     return true;
 }
 

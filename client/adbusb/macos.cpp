@@ -27,7 +27,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -36,6 +35,7 @@
 
 #include <android-base/logging.h>
 #include <android-base/thread_annotations.h>
+#include <fmt/format.h>
 
 #include "adb.h"
 #include "adb_trace.h"
@@ -178,7 +178,7 @@ static std::string darwinErrorToString(IOReturn result) {
         case kIOUSBUnknownPipeErr:
             return "pipe ref not recognized";
         default:
-            return std::format("unknown error ({:#x})", result);
+            return fmt::format("unknown error ({:#x})", result);
     }
 }
 
@@ -429,7 +429,7 @@ static void ProcessUsbInterface(io_service_t usbInterface) {
     kr = IOKIT_CALL(iface, GetInterfaceSubClass, &subclass);
     kr = IOKIT_CALL(iface, GetInterfaceProtocol, &protocol);
     if (!is_adb_interface(if_class, subclass, protocol)) {
-        DLOG(USB) << std::format(
+        DLOG(USB) << fmt::format(
                 "Interface '{}' is not an ADB interface: class={}, subclass={}, protocol={}",
                 interfaceName, if_class, subclass, protocol);
         return;
@@ -469,7 +469,7 @@ static void ProcessUsbInterface(io_service_t usbInterface) {
     kr = IOKIT_CALL(dev, GetLocationID, &locationId);
     std::string devpath;
     if (kr == kIOReturnSuccess) {
-        devpath = std::format("usb:{}X", locationId);
+        devpath = fmt::format("usb:{}X", locationId);
     }
 
     UInt8 serialIndex = kNoStringPresent;
@@ -488,7 +488,7 @@ static void ProcessUsbInterface(io_service_t usbInterface) {
     uint64_t negotiated_speed = GetNegotiatedSpeed(dev);
     uint64_t max_speed = GetMaxSpeed(dev, negotiated_speed);
 
-    DLOG(USB) << std::format("Found interface='{}' vid={:04x} pid={:04x} serial={}", interfaceName,
+    DLOG(USB) << fmt::format("Found interface='{}' vid={:04x} pid={:04x} serial={}", interfaceName,
                              vendor, product, serial);
     if (devpath.empty()) {
         devpath = serial;
@@ -499,7 +499,7 @@ static void ProcessUsbInterface(io_service_t usbInterface) {
     }
 
     if (!transport_server_owns_device(devpath, serial)) {
-        DLOG(USB) << std::format(
+        DLOG(USB) << fmt::format(
                 "ignoring device: not owned by this server dev_path: '{}', serial: '{}'", devpath,
                 serial);
         return;

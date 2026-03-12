@@ -26,7 +26,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <format>
 #include <optional>
 #include <string>
 #include <utility>
@@ -35,12 +34,13 @@
 #include <android-base/file.h>
 #include <android-base/parseint.h>
 #include <android-base/strings.h>
+#include <fmt/format.h>
 #include <procinfo/process.h>
 
 // Given a PID, read /proc/<pid>/cmdline and return cmdline.
 static std::string get_process_cmdline(pid_t pid) {
     std::string cmdline;
-    std::string path = std::format("/proc/{}/cmdline", pid);
+    std::string path = fmt::format("/proc/{}/cmdline", pid);
     if (!android::base::ReadFileToString(path, &cmdline)) {
         return "Unknown";
     }
@@ -84,8 +84,8 @@ static std::optional<IpPort> parse_ipv4(const sockaddr_in* sin) {
     if (!sin) {
         return {};
     }
-    return IpPort{std::format("{:08X}", sin->sin_addr.s_addr),
-                  std::format("{:04X}", ntohs(sin->sin_port))};
+    return IpPort{fmt::format("{:08X}", sin->sin_addr.s_addr),
+                  fmt::format("{:04X}", ntohs(sin->sin_port))};
 }
 
 static std::optional<IpPort> parse_ipv6(const sockaddr_in6* sin6) {
@@ -96,9 +96,9 @@ static std::optional<IpPort> parse_ipv6(const sockaddr_in6* sin6) {
     memcpy(addr_words, &sin6->sin6_addr, 16);
     std::string ip;
     for (uint32_t word : addr_words) {
-        ip += std::format("{:08X}", word);
+        ip += fmt::format("{:08X}", word);
     }
-    return IpPort{ip, std::format("{:04X}", ntohs(sin6->sin6_port))};
+    return IpPort{ip, fmt::format("{:04X}", ntohs(sin6->sin6_port))};
 }
 
 struct DirDeleter {
@@ -112,7 +112,7 @@ struct DirDeleter {
 // Return true is the process <PID> has a socket inode.
 // target_link is of the form socket:[<inode>].
 static bool pid_has_fd(pid_t pid, const std::string& target_link) {
-    std::string fd_dir_path = std::format("/proc/{}/fd", pid);
+    std::string fd_dir_path = fmt::format("/proc/{}/fd", pid);
     std::unique_ptr<DIR, DirDeleter> fd_dir(opendir(fd_dir_path.c_str()));
     if (!fd_dir) {
         return false;
@@ -121,7 +121,7 @@ static bool pid_has_fd(pid_t pid, const std::string& target_link) {
     // Iterate through all file descriptor symlinks under /proc/<pid>/fd/
     // to check if any of them points to our target socket inode link.
     while (dirent* fd_entry = readdir(fd_dir.get())) {
-        std::string fd_file = std::format("{}/{}", fd_dir_path, fd_entry->d_name);
+        std::string fd_file = fmt::format("{}/{}", fd_dir_path, fd_entry->d_name);
         std::string link_target;
         if (android::base::Readlink(fd_file, &link_target)) {
             if (link_target == target_link) {
@@ -137,7 +137,7 @@ static bool pid_has_fd(pid_t pid, const std::string& target_link) {
 // and check if any of them are pointing to the target socket inode. The string
 // we have to search for is socket:[<inode>].
 static std::optional<pid_t> inode_to_pid(uint64_t target_inode) {
-    std::string target_link = std::format("socket:[{}]", target_inode);
+    std::string target_link = fmt::format("socket:[{}]", target_inode);
 
     std::unique_ptr<DIR, DirDeleter> proc_dir(opendir("/proc"));
     if (!proc_dir) {

@@ -18,6 +18,8 @@
 
 #include "adb_trace.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 
 std::ostream& operator<<(std::ostream& os, const ServiceInfo& info) {
@@ -64,7 +66,7 @@ namespace mdns {
 DiscoveredServices discovered_services [[clang::no_destroy]];
 
 static std::string fq_name(const ServiceInfo& si) {
-    return std::format("{}.{}", si.instance, si.service);
+    return fmt::format("{}.{}", si.instance, si.service);
 }
 
 void DiscoveredServices::ServiceCreated(const ServiceInfo& service_info) {
@@ -124,7 +126,7 @@ void DiscoveredServices::ServiceDeleted(const ServiceInfo& service_info) {
 std::optional<ServiceInfo> DiscoveredServices::FindInstance(const std::string& service,
                                                             const std::string& instance) {
     std::lock_guard lock(services_mutex_);
-    std::string fully_qualified_name = std::format("{}.{}", instance, service);
+    std::string fully_qualified_name = fmt::format("{}.{}", instance, service);
     if (!services_.contains(fully_qualified_name)) {
         return {};
     }

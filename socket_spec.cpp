@@ -26,6 +26,7 @@
 #include <android-base/parsenetaddress.h>
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
+#include <fmt/format.h>
 #include <cutils/sockets.h>
 
 #include "adb.h"
@@ -243,7 +244,7 @@ bool socket_spec_connect(unique_fd* fd, std::string_view address, int* port,
                     port_value = mdns_info->port;
                     if (transport_name) {
                         *transport_name =
-                                std::format("{}.{}", mdns_info->instance, mdns_info->service);
+                                fmt::format("{}.{}", mdns_info->instance, mdns_info->service);
                     }
                 }
             } else {

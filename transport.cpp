@@ -46,6 +46,7 @@
 #include <com_android_adbd_flags.h>
 #endif
 #include <diagnose_usb.h>
+#include <fmt/format.h>
 
 #include "adb.h"
 #include "adb_auth.h"
@@ -616,7 +617,7 @@ void FdConnection::Close() {
 }
 
 void send_packet(apacket* p, atransport* t) {
-    DLOG(PACKETS) << std::format("packet --> {}{}{}{}", ((char*)(&(p->msg.command)))[0],
+    DLOG(PACKETS) << fmt::format("packet --> {}{}{}{}", ((char*)(&(p->msg.command)))[0],
                                  ((char*)(&(p->msg.command)))[1], ((char*)(&(p->msg.command)))[2],
                                  ((char*)(&(p->msg.command)))[3]);
 

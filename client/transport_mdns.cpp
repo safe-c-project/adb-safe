@@ -29,6 +29,7 @@
 
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
+#include <fmt/format.h>
 
 #include "adb_client.h"
 #include "adb_mdns.h"
@@ -53,8 +54,8 @@ static void RequestConnectToDevice(const ServiceInfo& info) {
     std::thread([=] {
         DLOG(MDNS) << "Attempting to secure connect to instance '" << info << "'";
         std::string response;
-        connect_device(std::format("{}.{}", info.instance, info.service), &response);
-        DLOG(MDNS) << std::format("secure connect to {} regtype {} ({}:{}) : {}", info.instance,
+        connect_device(fmt::format("{}.{}", info.instance, info.service), &response);
+        DLOG(MDNS) << fmt::format("secure connect to {} regtype {} ({}:{}) : {}", info.instance,
                                   info.service, info.v4_address_string(), info.port, response);
     }).detach();
 }
@@ -152,7 +153,7 @@ std::string mdns_check() {
 std::string mdns_list_discovered_services() {
     std::string result;
     auto cb = [&](const ServiceInfo& si) {
-        result += std::format("{}\t{}\t{}:{}\n", si.instance, si.service, si.v4_address_string(),
+        result += fmt::format("{}\t{}\t{}:{}\n", si.instance, si.service, si.v4_address_string(),
                               si.port);
     };
     mdns::discovered_services.ForAllServices(cb);
@@ -169,7 +170,7 @@ std::optional<ServiceInfo> mdns_get_connect_service_info(const std::string& name
     }
 
     std::string fq_service =
-            std::format("{}.{}", mdns_instance->service_name, mdns_instance->transport_type);
+            fmt::format("{}.{}", mdns_instance->service_name, mdns_instance->transport_type);
     return mdns::discovered_services.FindInstance(fq_service, mdns_instance->instance_name);
 }
 

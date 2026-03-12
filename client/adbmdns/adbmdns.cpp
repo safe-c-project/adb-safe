@@ -17,6 +17,8 @@
 #include "adbmdns.h"
 #include "adbmdns_bridge.h"
 
+#include <fmt/format.h>
+
 #include <stdint.h>
 
 #include "adb_trace.h"
@@ -25,9 +27,9 @@
 
 template <typename E>
     requires std::is_enum_v<E>
-struct std::formatter<E> : std::formatter<std::string> {
+struct fmt::formatter<E> : fmt::formatter<std::string> {
     constexpr auto format(const E& e, auto& ctx) const {
-        using Base = std::formatter<std::string>;
+        using Base = fmt::formatter<std::string>;
         return Base::format("Enum(" + std::to_string(e) + ")", ctx);
     }
 };
@@ -96,7 +98,7 @@ static std::vector<std::vector<uint8_t>> parseTxt(const uint32_t num_txt_kv,
     for (uint32_t kv_index = 0; kv_index < num_txt_kv; kv_index++) {
         std::string key(txt_kvs[kv_index].key, txt_kvs[kv_index].key_size);
         std::string value(txt_kvs[kv_index].value, txt_kvs[kv_index].value_size);
-        std::string entry = std::format("{}={}", key, value);
+        std::string entry = fmt::format("{}={}", key, value);
 
         // Convert string into vector<uint8_t>
         std::vector<uint8_t> u8_vec;

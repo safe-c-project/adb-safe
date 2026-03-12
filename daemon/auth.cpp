@@ -269,7 +269,7 @@ static void adbd_key_removed(const char* public_key, size_t len) {
 void adbd_auth_init() {
     auto adbd_auth_version = adbd_auth_get_max_version();
     auto max_handled_version = 3u;
-    LOG(INFO) << std::format("adbd_auth detected v={} (max_handled={})", adbd_auth_version,
+    LOG(INFO) << fmt::format("adbd_auth detected v={} (max_handled={})", adbd_auth_version,
                              max_handled_version);
     if (adbd_auth_version >= max_handled_version) {
         AdbdAuthCallbacksV3 cb{};

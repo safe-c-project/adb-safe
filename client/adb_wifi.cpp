@@ -25,6 +25,7 @@
 #include <adb/crypto/x509_generator.h>
 #include <android-base/file.h>
 #include <android-base/parsenetaddress.h>
+#include <fmt/format.h>
 #include "client/pairing/pairing_client.h"
 #include "client/transport_mdns.h"
 
@@ -230,7 +231,7 @@ void adb_wifi_pair_device(const std::string& host, const std::string& password,
 
     PairingResultWaiter waiter;
     std::unique_lock<std::mutex> lock(waiter.mutex_);
-    if (!client->Start(mdns_info.has_value() ? std::format("{}:{}", mdns_info->v4_address_string(),
+    if (!client->Start(mdns_info.has_value() ? fmt::format("{}:{}", mdns_info->v4_address_string(),
                                                            mdns_info->port)
                                              : host,
                        waiter.OnResult, &waiter)) {

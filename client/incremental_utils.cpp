@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <format>
 #include <numeric>
 #include <optional>
 #include <unordered_set>
@@ -30,6 +29,7 @@
 #include <android-base/strings.h>
 #include <ziparchive/zip_archive.h>
 #include <ziparchive/zip_writer.h>
+#include <fmt/format.h>
 
 #include "adb_io.h"
 #include "adb_trace.h"
@@ -69,7 +69,7 @@ static inline std::optional<int32_t> read_int32(borrowed_fd fd, std::string* err
     int32_t result;
     if (!ReadFdExactly(fd, &result, sizeof(result))) {
         *error =
-                std::format("Failed to read int: {}", errno == 0 ? "End of file" : strerror(errno));
+                fmt::format("Failed to read int: {}", errno == 0 ? "End of file" : strerror(errno));
         return {};
     }
     return result;
@@ -77,7 +77,7 @@ static inline std::optional<int32_t> read_int32(borrowed_fd fd, std::string* err
 
 static inline bool skip_int(borrowed_fd fd, std::string* error) {
     if (adb_lseek(fd, 4, SEEK_CUR) < 0) {
-        *error = std::format("Failed to seek: {}", strerror(errno));
+        *error = fmt::format("Failed to seek: {}", strerror(errno));
         return false;
     }
     return true;
@@ -102,7 +102,7 @@ static inline bool append_bytes_with_size(borrowed_fd fd, std::vector<char>* byt
     }
     int32_t size = int32_t(le32toh(*le_size));
     if (size < 0 || size > *bytes_left) {
-        *error = std::format("Invalid size {}", size);
+        *error = fmt::format("Invalid size {}", size);
         return false;
     }
     if (size == 0) {
@@ -113,7 +113,7 @@ static inline bool append_bytes_with_size(borrowed_fd fd, std::vector<char>* byt
     bytes->resize(old_size + sizeof(*le_size) + size);
     memcpy(bytes->data() + old_size, &le_size.value(), sizeof(*le_size));
     if (!ReadFdExactly(fd, bytes->data() + old_size + sizeof(*le_size), size)) {
-        *error = std::format("Failed to read data: {}",
+        *error = fmt::format("Failed to read data: {}",
                              errno == 0 ? "End of file" : strerror(errno));
         return false;
     }
@@ -127,7 +127,7 @@ static inline bool skip_bytes_with_size(borrowed_fd fd, std::string* error) {
     }
     int32_t size = int32_t(le32toh(*le_size));
     if (size < 0) {
-        *error = std::format("Invalid size {}", size);
+        *error = fmt::format("Invalid size {}", size);
         return false;
     }
     if (adb_lseek(fd, size, SEEK_CUR) < 0) {
@@ -175,7 +175,7 @@ std::optional<std::pair<off64_t, ssize_t>> skip_id_sig_headers(borrowed_fd fd, s
     int32_t tree_size = int32_t(le32toh(*le_tree_size));  // size of the verity tree
     off_t offset = adb_lseek(fd, 0, SEEK_CUR);
     if (offset < 0) {
-        *error = std::format("Failed to get offset: {}", strerror(errno));
+        *error = fmt::format("Failed to get offset: {}", strerror(errno));
         return {};
     }
     return std::make_pair(offset, tree_size);

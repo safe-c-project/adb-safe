@@ -18,7 +18,6 @@
 
 #include <cstdio>
 #include <cstring>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +32,7 @@
 #include <android-base/file.h>
 #include <android-base/logging.h>
 #include <android-base/scopeguard.h>
+#include <fmt/format.h>
 #include <openssl/base64.h>
 
 #include "adb_install.h"
@@ -84,7 +84,7 @@ class ISSignedDatabaseEntry : public ISDatabaseEntry {
     bool is_v4_signed() const override { return true; };
 
     std::string serialize() const override {
-        return std::format("{}:{}:{}:{}:{}", filename_, size_, file_id_, signature_,
+        return fmt::format("{}:{}:{}:{}:{}", filename_, size_, file_id_, signature_,
                            kProtocolVersion);
     }
 
@@ -106,7 +106,7 @@ class ISUnsignedDatabaseEntry : public ISDatabaseEntry {
     bool is_v4_signed() const override { return false; };
 
     std::string serialize() const override {
-        return std::format("{}:{}:{}", filename_, size_, file_id_);
+        return fmt::format("{}:{}:{}", filename_, size_, file_id_);
     }
 
     borrowed_fd fd() const { return fd_; }
@@ -129,7 +129,7 @@ static std::optional<std::pair<std::vector<char>, int32_t>> read_signature(
         if (errno == ENOENT) {
             return std::make_pair(std::vector<char>{}, 0);
         }
-        *error = std::format("Failed to open signature file '{}': {}", signature_file,
+        *error = fmt::format("Failed to open signature file '{}': {}", signature_file,
                              strerror(errno));
         return {};
     }
@@ -140,14 +140,14 @@ static std::optional<std::pair<std::vector<char>, int32_t>> read_signature(
 static bool validate_signature(const std::vector<char>& signature, int32_t tree_size,
                                size_t file_size, std::string* error) {
     if (signature.size() > kMaxSignatureSize) {
-        *error = std::format("Signature is too long: {}. Max allowed is {}", signature.size(),
+        *error = fmt::format("Signature is too long: {}. Max allowed is {}", signature.size(),
                              kMaxSignatureSize);
         return false;
     }
 
     if (Size expected = verity_tree_size_for_file(file_size); tree_size != expected) {
         *error =
-                std::format("Verity tree size mismatch [was {}, expected {}]", tree_size, expected);
+                fmt::format("Verity tree size mismatch [was {}, expected {}]", tree_size, expected);
         return false;
     }
 
@@ -176,13 +176,13 @@ static std::optional<std::pair<unique_fd, size_t>> open_and_get_size(const std::
                                                                      std::string* error) {
     unique_fd fd(adb_open(file.c_str(), O_RDONLY));
     if (fd < 0) {
-        *error = std::format("Failed to open input file '{}': {}", file, strerror(errno));
+        *error = fmt::format("Failed to open input file '{}': {}", file, strerror(errno));
         return {};
     }
 
     struct stat st;
     if (fstat(fd.get(), &st)) {
-        *error = std::format("Failed to stat input file '{}': {}", file, strerror(errno));
+        *error = fmt::format("Failed to stat input file '{}': {}", file, strerror(errno));
         return {};
     }
 
@@ -205,7 +205,7 @@ static std::optional<std::vector<std::unique_ptr<ISDatabaseEntry>>> build_databa
             return {};
         }
         if (requires_v4_signature(file) && signature_and_tree_size->first.empty()) {
-            std::string error_msg = std::format("V4 signature missing for '{}'", file);
+            std::string error_msg = fmt::format("V4 signature missing for '{}'", file);
             if (check_policy == CheckPolicy::ALLOW_MISSING_SIGNATURES) {
                 fprintf(stderr, "%s.\n", error_msg.c_str());
             } else {
@@ -284,7 +284,7 @@ static std::optional<unique_fd> connect_and_send_database(
     std::string inner_error;
     auto connection_fd = unique_fd(send_abb_exec_command(command_args, &inner_error));
     if (connection_fd < 0) {
-        *error = std::format("Failed to run '{}': {}", android::base::Join(command_args, " "),
+        *error = fmt::format("Failed to run '{}': {}", android::base::Join(command_args, " "),
                              inner_error);
         return {};
     }
@@ -340,7 +340,7 @@ static bool wait_for_installation(int read_fd, std::string* error) {
     std::string child_stdout;
     child_stdout.resize(kMaxMessageSize);
     if (!ReadFdExactly(read_fd, child_stdout.data(), kMaxMessageSize) && errno != 0) {
-        *error = std::format("Failed to read output: {}", strerror(errno));
+        *error = fmt::format("Failed to read output: {}", strerror(errno));
         return false;
     }
     // Truncate to '\0'. `ReadFdExactly` reads until the end of the steam and leaves the remaining
