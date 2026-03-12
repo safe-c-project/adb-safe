@@ -386,7 +386,8 @@ static std::optional<Process> start_inc_server_and_stream_signed_files(
         *error = "adb: failed to create socket pair for child to print to parent";
         return {};
     }
-    auto [pipe_read_fd, pipe_write_fd] = print_fds;
+    auto pipe_read_fd = print_fds[0];
+    auto pipe_write_fd = print_fds[1];
     auto read_fd_cleaner = android::base::make_scope_guard([&] { adb_close(pipe_read_fd); });
     auto write_fd_cleaner = android::base::make_scope_guard([&] { adb_close(pipe_write_fd); });
     close_on_exec(pipe_read_fd);
