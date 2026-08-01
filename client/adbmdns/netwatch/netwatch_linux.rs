@@ -37,6 +37,7 @@ use nix::sys::socket::SockProtocol;
 use nix::sys::socket::SockType;
 use std::collections::HashMap;
 use std::fmt;
+use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::thread;

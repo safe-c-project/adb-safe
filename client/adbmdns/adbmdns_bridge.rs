@@ -297,7 +297,7 @@ impl log::Log for AdbLogger {
 /// 3. Accept NUL-terminated strings for all const char* parameters
 /// 4. Accept a buffer of `num_ipv4s` 32-bit values in `ipv4s` (expected to be network order octets)
 /// 5. Accept a buffer of bytes in `ipv6s` which is the size of `num_ipv6s` * 16 (expected to be a sequence of sequences of octets, flattened).
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub unsafe extern "C" fn adbmdns_start(
     log_callback: AdbLoggerCallback,
     event_callback: EventCallback,
