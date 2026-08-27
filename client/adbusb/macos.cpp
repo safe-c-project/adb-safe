@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
+
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <IOKit/IOCFPlugIn.h>
@@ -42,7 +44,6 @@
 #include "adb_usb_descriptors.h"
 #include "client/adbusb/adb_usb_connection.h"
 #include "client/usb.h"
-#include "sysdeps.h"
 #include "transport.h"
 #include "types.h"
 

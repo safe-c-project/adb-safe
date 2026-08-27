@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "usb_libusb_inhouse_hotplug.h"
 
 #include <chrono>

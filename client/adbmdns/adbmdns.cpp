@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "adbmdns.h"
 #include "adbmdns_bridge.h"
 

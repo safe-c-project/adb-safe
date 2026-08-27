@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
+
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +49,6 @@
 #include "adb_auth.h"
 #include "adb_io.h"
 #include "adb_utils.h"
-#include "sysdeps.h"
 #include "transport.h"
 
 static std::mutex& g_keys_mutex = *new std::mutex;

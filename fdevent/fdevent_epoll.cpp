@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "fdevent_epoll.h"
 
 #if defined(__linux__)

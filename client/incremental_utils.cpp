@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "incremental_utils.h"
 
 #include <algorithm>
@@ -33,7 +34,6 @@
 
 #include "adb_io.h"
 #include "adb_trace.h"
-#include "sysdeps.h"
 
 using namespace std::literals;
 

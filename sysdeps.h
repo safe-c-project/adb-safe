@@ -24,9 +24,12 @@
 #  undef _WIN32
 #endif
 
-// Include this protobuf header first, because it uses some write() calls
-// that we will redefine later. Not all modules that include sysdeps.h use
-// protobufs, so only include it if it exists.
+// Include protobuf headers first, because they expose Abseil's LOG/VLOG macros
+// and use some write() calls that we will redefine later. Not all modules that
+// include sysdeps.h use protobufs, so only include them if they exist.
+#if __has_include("google/protobuf/descriptor.h")
+#include "google/protobuf/descriptor.h"
+#endif
 #if __has_include("google/protobuf/io/coded_stream.h")
 #include "google/protobuf/io/coded_stream.h"
 #endif

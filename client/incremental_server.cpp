@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "incremental_server.h"
 
 #include <inttypes.h>
@@ -40,7 +41,6 @@
 #include "adb_unique_fd.h"
 #include "adb_utils.h"
 #include "incremental_utils.h"
-#include "sysdeps.h"
 
 namespace incremental {
 

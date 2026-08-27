@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
+
 #include "mdns_tracker.h"
 
 #include <list>

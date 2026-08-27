@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "discovered_services.h"
 
 #include "adb_trace.h"

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "transport.h"
 
 #ifdef _WIN32
@@ -43,7 +44,6 @@
 
 #include "fdevent/fdevent.h"
 #include "mdns_tracker.h"
-#include "sysdeps.h"
 
 namespace {
 

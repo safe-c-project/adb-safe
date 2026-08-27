@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "adb_install.h"
 
 #include <fcntl.h>
@@ -39,7 +40,6 @@
 #include "commandline.h"
 #include "fastdeploy.h"
 #include "incremental.h"
-#include "sysdeps.h"
 
 using namespace std::literals;
 

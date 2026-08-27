@@ -14,11 +14,11 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "usb_libusb_hotplug.h"
 
 #include "adb_trace.h"
 #include "adb_utils.h"
-#include "sysdeps.h"
 #include "usb_libusb.h"
 #include "usb_libusb_inhouse_hotplug.h"
 

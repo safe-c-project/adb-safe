@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "adb_io.h"
 
 #include <unistd.h>
@@ -30,7 +31,6 @@
 #include "adb.h"
 #include "adb_trace.h"
 #include "adb_utils.h"
-#include "sysdeps.h"
 
 bool SendProtocolString(borrowed_fd fd, std::string_view s) {
     unsigned int length = s.size();

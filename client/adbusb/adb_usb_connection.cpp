@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "adb_usb_connection.h"
 
 #include "adb_trace.h"

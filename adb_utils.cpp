@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "adb_utils.h"
 #include "adb_unique_fd.h"
 
@@ -33,7 +34,6 @@
 
 #include "adb.h"
 #include "adb_trace.h"
-#include "sysdeps.h"
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
