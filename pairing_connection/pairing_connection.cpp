@@ -180,6 +180,9 @@ PairingConnectionCtx::~PairingConnectionCtx() {
     if (thread_.joinable()) {
         thread_.join();
     }
+    // ~TlsConnectionImpl calls SSL_shutdown, which writes a close_notify to the fd number: free
+    // it while that number is still ours. The members alone would destroy tls_ after fd_.
+    tls_.reset();
     fd_.reset();
 }
 
