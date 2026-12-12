@@ -1376,6 +1376,7 @@ static bool sync_recv_v2(SyncConnection& sc, const std::string& rpath, const std
     uint64_t bytes_copied = 0;
 
     SyncDecoder decoder(compression);
+    bool done = false;
 
     while (true) {
         std::array<char, sizeof(sync_data)> raw{};
@@ -1386,6 +1387,7 @@ static bool sync_recv_v2(SyncConnection& sc, const std::string& rpath, const std
         sync_wire::Header msg = sync_wire::parse_header(raw);
 
         if (msg.id == ID_DONE) {
+            done = true;
             if (!decoder.Finish()) {
                 sc.Error("unexpected ID_DONE");
                 return false;
@@ -1430,6 +1432,13 @@ static bool sync_recv_v2(SyncConnection& sc, const std::string& rpath, const std
             sc.ReportProgress(name, bytes_copied, expected_size);
 
             if (result == DecodeResult::NeedInput) {
+                // After ID_DONE no input will come: the device sent a truncated stream. Reading
+                // another header would wait forever (and a second ID_DONE aborts in Finish).
+                if (done) {
+                    sc.Error("decompress failed: stream ended before ID_DONE");
+                    adb_unlink(lpath.c_str());
+                    return false;
+                }
                 break;
             } else if (result == DecodeResult::MoreOutput) {
                 continue;
