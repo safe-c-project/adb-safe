@@ -308,3 +308,130 @@ Asides: HandleRead's false return is ignored (366), so a bad-header STLS still s
 with no handshake started; the transport hangs until kicked. device_tracker_send's `%04x` into a
 5-byte buffer truncates the length of a device list over 64 KiB (kept as is). send_packet checks
 `t == nullptr` after dereferencing `t` (634).
+
+# file_sync_client.cpp under -fsafe-cxx
+
+Branch `safe-cxx-file-sync`: port in 6145c115, fixes in 4d8acc1d, 588ab2f2, 2de9fd0b, 01329a42.
+Original line numbers are from 451297c; "port:" lines are from this branch. New header
+`client/file_sync_wire.h` holds the checked encode/decode of the sync protocol structs.
+
+## Counts
+
+| | |
+|---|---|
+| checker errors located in file_sync_client.cpp, before | 280 |
+| checker errors located in file_sync_client.cpp, after | 0 |
+| checker errors located in client/file_sync_wire.h (new) | 0 |
+| checker errors in other headers, before / after | 401 / 401 (compression_utils.h 130, sysdeps.h 78, file_sync_protocol.h 46, ...); none is an instantiation from this file |
+| `__unsafe` functions | 29: 20 free functions, 9 members of 2 `class __unsafe` (`SyncEncoder`, `SyncDecoder`) |
+| `__unsafe { }` blocks | 0 |
+| plain clang `-fsyntax-only` of file_sync_client.cpp, same flags | builds, no warnings from the file |
+| gate check | raw pointer arithmetic planted in `sync_recv_v2` and in the `FinishLsImpl` template is reported (both instantiations) |
+| differential test, old struct casts vs file_sync_wire.h (2M rounds each of data/status header, stat v1/v2, dent v1/v2, entry name, request encoding) | 0 diffs; planted mutations give 818267 diffs (entry name not ending at NUL) and 2000000 (dent_v2 mtime offset) |
+
+The test is `adb-wt/file_sync_wire_difftest.cpp` (outside the repo):
+`clang++ -std=c++20 -O2 -I file_sync file_sync_wire_difftest.cpp -o difftest && ./difftest`.
+
+## __unsafe sites (port lines)
+
+| Line | What | Why |
+|---|---|---|
+| 78 | `errno_str` | `strerror` returns a static buffer |
+| 83, 87 | `from_c` | the public API takes argv C strings |
+| 91, 95, 100 | `local_stat`, `local_lstat`, `clear_stat` | out pointer to `struct stat`; `clear_stat` is FinishStat's memset (G1) |
+| 104, 109, 119, 123 | `read_link`, `list_local_dir`, `read_file`, `set_time_and_mode` | readlink buffer, `DIR*`/`dirent*`, `ReadFileToString` out pointer, `utime`/`umask`/`chmod` |
+| 135, 139, 143, 148 | `read_some`, `read_exact`, `write_exact`, `poll_readable_now` | adb_read, ReadFdExactly, WriteFdExactly take pointer + length (here a span); `adb_poll` takes a pollfd pointer |
+| 154 | `block_bytes` | Block has no span accessor |
+| 158, 164 | `mkdir_via_shell`, `exit_now` | callback passed by pointer; `_exit` |
+| 182, 198 | `query_features`, `connect_sync` | the feature names are `const char*` globals; error out pointers |
+| 204-251 | `SyncEncoder` (ctor, `ReadInput`, `Encode`, `output`) | codec reached through a base pointer into a variant; owns the output Block (F2) |
+| 259-299 | `SyncDecoder` (ctor, `ReadInput`, `Finish`, `Decode`, `output`) | same, and the decoder keeps a span of its own output buffer |
+| 311 | `format` | printf-style messages; C varargs are refused even in `__unsafe` (G2) |
+
+Other rewrites: every struct cast or memcpy of a wire struct became a `std::array<char, N>` read plus a
+`sync_wire::parse_*` (little-endian decode, the same bytes on every host adb builds for), requests are
+built with `put_u32`/`put_bytes` into a `std::vector<char>`, the dent name check works on the bytes up
+to the first NUL as `strchr` did, `struct stat*` parameters became references, C string paths became
+`std::string`, the acknowledgement reader's lambda became a member, the feature bools are read once.
+Two behavior changes, output identical: `adb ls` prints the listing once it is complete instead of while
+it streams, and remote_build_list sorts entries after the listing (F3).
+
+## Findings
+
+### R1. REAL BUG: the device's failure-reason length is unbounded (file_sync_client.cpp:786-796; fixed in 4d8acc1d)
+ReportCopyFailure does `std::vector<char> buf(msg.status.msglen + 1)` and reads `msglen` bytes. It is
+called for any header that is not DATA or DONE during a pull (1125, 1213, where the `size` field is
+taken as the length) and for ID_FAIL after a failed write (992). The only other reader of a failure
+(ReadAcknowledgements, 871) caps it at SYNC_DATA_MAX. Trigger: a compromised device answers a RECV
+with any id and a size near 4 GiB. Effect: the host allocates it (bad_alloc ends adb); with
+`0xffffffff`, `msglen + 1` wraps to 0 in uint32_t, the vector is empty and `&buf[0]` is undefined
+(hardened libc++ traps; a plain build passes null to read, which fails with EFAULT). By code reading.
+The checker pointed at the line (`&buf[0]`, a raw buffer); the missing bound was found while rewriting it.
+
+### R2. REAL BUG: an empty push/pull destination becomes `/` (file_sync_client.cpp:68-75, 1355, 1629; fixed in 588ab2f2)
+`adb push dir ""` or `adb pull /sdcard/dir ""` (an unset shell variable is enough) reaches
+ensure_trailing_separators with an empty string, and `back()` on it is undefined. In a plain build it
+reads the short-string size byte (0), so the path gets a `/` and becomes `/`: push copies into the
+device's root directory, pull writes into the host's `/` (the drive root on Windows). Reproduced in a
+standalone copy of ensure_trailing_separators: plain -O0 and -O2 give `'/'`, hardened libc++ traps
+(SIGTRAP). Not run against a device. Also `dst[dst_len - 1]` (1481, 1709) reads one byte before an
+empty `dst`. The checker refused `dst[dst_len - 1]` (raw pointer indexing), which is what made me ask
+about an empty `dst`; it does not refuse `std::string::back()`, which is left to hardened libc++.
+
+### R3. REAL BUG: an empty directory entry name makes pull recurse forever (file_sync_client.cpp:544-562, 1558-1577; fixed in 2de9fd0b)
+The traversal check rejects names with `/` but accepts `namelen == 0` and names that start with NUL.
+remote_build_list then builds a copyinfo whose paths are the parent's own; as a directory it goes on
+`dirlist` and the recursion lists the same directory again, without end, until the stack runs out. The
+code says it defends against a compromised device here (551-554); this is a way around that, for a
+denial of service. By code reading. The checker refused `buf[len] = 0` and `strchr` (C array, unlisted
+function); the case showed up while writing `sync_wire::dent_name`.
+
+### R4. REAL BUG: a compressed pull cut short before ID_DONE hangs (file_sync_client.cpp:1199-1263; brotli case fixed in 01329a42)
+After ID_DONE, sync_recv_v2 calls `Decode` until Done. With a truncated stream the brotli decoder
+returns NeedInput: the loop reads another header and the host waits forever, since the device is waiting
+for the next request (a second ID_DONE would abort in `Decoder::Finish`). The LZ4 decoder returns
+MoreOutput with no output forever, a busy loop. Zstd stops itself after 15 calls ("no progress") and
+errors. Reproduced with the real decoders (scratch `truncated.cpp`: encode 200 KB, feed half, Finish,
+then Decode): brotli NeedInput, lz4 1000000 empty MoreOutput results, zstd Error. Not fixed for LZ4: the
+fix belongs in compression_utils.h (`LZ4Decoder::Decode`: finished, input empty, not done and no
+output is an Error), which this port does not touch. Not pointed at by the checker: found reviewing the
+decode loop the port moved behind `SyncDecoder`.
+
+### F1. FALSE POSITIVE: `ReportDeferredCopyFailure` "may change memory a borrow points into" (801-803)
+`from`/`to` are references into the deque and `Error()` is a non-const member, but Error only prints.
+The port moves the entry out and pops it first.
+
+### F2. FALSE POSITIVE: codecs "point into" the Block they are given (663-725, 1172-1228)
+`encoder->Encode(&output)` and `decoder->Append(std::move(block))` were refused under the worst-case
+rule for non-const reference arguments (T11): the encoder may keep a borrow of `output`, the decoder of
+`block`, so destroying them first fails the drop check. Neither keeps one. The trusted wrappers read
+into and own the Blocks.
+
+### F3. FALSE POSITIVE: the ls callback (532-573, 1558-1579)
+A `std::function` holding a borrowing lambda was refused, then a `[[clang::noescape]]` template
+callback was refused for capturing a mutable reference, and capturing `sc` overlapped the `sc` passed
+to `sync_ls`. The callback runs during the call only. The port collects entries into a vector.
+
+### F4. FALSE POSITIVE: `features_` borrows (233-250, 961)
+It points into adb_get_feature_set's function-local static, which is `[[clang::no_destroy]]`. The port
+reads the bools once in `query_features`.
+
+### F5. FALSE POSITIVE (latent): fields with no default (17 + 13 errors)
+`TransferLedger::expect_multiple_files` is not set by `Reset()`, but every path sets it
+(SetExpectedTotalBytes or ComputeExpectedTotalBytes) before ReportProgress reads it, and the
+`have_*` bools are read only once the connection is valid. Defaults added.
+
+### G1. RULE GAP: a C struct's implicit members are checked against the library list under its name
+`struct stat st;` and `st = {};` are refused as "'stat' is not on the Safe C++ library list" (19 + 1
+errors); `struct stat st{};` is accepted. A 4-line probe reproduces it. Default-initializing a POSIX
+struct should be accepted as value-initializing is, or refused with a message about initialization.
+
+### G2. RULE GAP: rules not waived in `__unsafe` code (transport G2 again)
+A C variadic function is refused even when `__unsafe`, so `Error(fmt, ...)` and friends became a
+variadic template over StringPrintf, which loses `-Wformat` checking of 68 call sites (a static_assert
+keeps the argument types to numbers and C strings). `Block()` inside an `__unsafe` member is refused
+("leaves non-null member data_ empty"; Block treats null as empty, sockets F11); the port writes `Block(0)`.
+
+### G3. COVERAGE NOTE: what the checker did not see
+R2's `back()` on an empty string and R4's loop are outside its model (bounds are hardened libc++'s job;
+termination is not checked). R1 and R3 it pointed near: it refused the raw buffer, not the missing bound.
