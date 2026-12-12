@@ -1740,7 +1740,9 @@ static bool remote_build_list(SyncConnection& sc, std::vector<copyinfo>& file_li
     bool listed = sync_ls(sc, rpath, entries);
 
     for (const LsEntry& e : entries) {
-        if (IsDotOrDotDot(e.name)) {
+        // An empty name (or one that starts with NUL) names rpath itself: as a directory it
+        // would be listed again forever.
+        if (e.name.empty() || IsDotOrDotDot(e.name)) {
             continue;
         }
 
