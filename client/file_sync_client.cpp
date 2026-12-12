@@ -1004,6 +1004,12 @@ class SyncConnection {
     // `msg` is the header just read; its size is the length of the reason that follows.
     bool ReportCopyFailure(const std::string& from, const std::string& to,
                            sync_wire::Header msg) {
+        // The length comes from the device: bound it as ReadAcknowledgements does.
+        if (msg.size > SYNC_DATA_MAX) {
+            Error("failed to copy '%s' to '%s'; too-long failure reason from daemon: %" PRIu32,
+                  from.c_str(), to.c_str(), msg.size);
+            return false;
+        }
         std::string reason(msg.size, '\0');
         if (!read_exact(fd, reason)) {
             Error("failed to copy '%s' to '%s'; failed to read reason (!): %s", from.c_str(),
