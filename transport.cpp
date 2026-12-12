@@ -653,6 +653,11 @@ __unsafe bool BlockingConnectionAdapter::DoTlsHandshake(RSA* key, std::string* a
     if (read_thread_.joinable()) {
         read_thread_.join();
     }
+    // A Stop() that ran between the STLS packet and this lock has already taken and joined the
+    // threads; a read thread started now would never be joined, and ~std::thread on it aborts.
+    if (stopped_) {
+        return false;
+    }
     bool success = this->underlying_->DoTlsHandshake(key, auth_key);
     StartReadThread();
     return success;
@@ -1142,6 +1147,16 @@ static void fdevent_unregister_transport(atransport* t) {
 }
 
 static void fdevent_register_transport(atransport* t) {
+#if ADB_HOST
+    // A kick that lands while the reconnect thread is inside Reconnect() stops a connection that
+    // was not started yet, so it does nothing; starting it now would bring back a transport the
+    // user disconnected, and leave it unkickable (kicked_ is already set).
+    if (t->kicked()) {
+        DLOG(TRANSPORT) << "transport " << t->name << " was kicked before it started";
+        remove_transport(t);
+        return;
+    }
+#endif
     auto state = to_string(t->GetConnectionState());
     DLOG(TRANSPORT) << "registering: " << t->name << " state=" << state << " type=" << t->type;
 
@@ -1315,6 +1330,7 @@ namespace {
 // pointer.
 struct TransportChoice {
     TransportId id = 0;
+    ConnectionState state = kCsAny;
     bool ambiguous = false;
     std::string error;
 };
@@ -1331,6 +1347,7 @@ static bool choose_transport(TransportChoice& c, const atransport* t, TransportT
     if (transport_id) {
         if (t->id == transport_id) {
             c.id = t->id;
+            c.state = t->GetConnectionState();
             return false;
         }
     } else if (transport_name) {
@@ -1342,6 +1359,7 @@ static bool choose_transport(TransportChoice& c, const atransport* t, TransportT
                 return false;
             }
             c.id = t->id;
+            c.state = t->GetConnectionState();
         }
     } else {
         if (type == kTransportUsb && t->type == kTransportUsb) {
@@ -1352,6 +1370,7 @@ static bool choose_transport(TransportChoice& c, const atransport* t, TransportT
                 return false;
             }
             c.id = t->id;
+            c.state = t->GetConnectionState();
         } else if (type == kTransportLocal && t->type == kTransportLocal) {
             if (c.id) {
                 c.error = "more than one emulator";
@@ -1360,6 +1379,7 @@ static bool choose_transport(TransportChoice& c, const atransport* t, TransportT
                 return false;
             }
             c.id = t->id;
+            c.state = t->GetConnectionState();
         } else if (type == kTransportAny) {
             if (c.id) {
                 c.error = "more than one device/emulator";
@@ -1368,6 +1388,7 @@ static bool choose_transport(TransportChoice& c, const atransport* t, TransportT
                 return false;
             }
             c.id = t->id;
+            c.state = t->GetConnectionState();
         }
     }
     return true;
@@ -1409,8 +1430,9 @@ atransport* acquire_one_transport(TransportType type, const char* transport_name
 
     if (result && !accept_any_state) {
         // The caller requires an active transport.
-        // Make sure that we're actually connected.
-        ConnectionState state = result->GetConnectionState();
+        // Make sure that we're actually connected. The state was read under the transport lock:
+        // callers off the main thread (wait-for-*) may see result freed by now.
+        ConnectionState state = choice.state;
         switch (state) {
             case kCsConnecting:
                 choice.error = "device still connecting";
