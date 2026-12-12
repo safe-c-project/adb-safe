@@ -25,8 +25,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
-#include <mutex>
+#include <limits>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -43,71 +46,151 @@
 #include "transport.h"
 #include "types.h"
 
+#ifndef __SAFE_CXX__
+#define __unsafe
+#endif
+
 using namespace std::chrono_literals;
 
-static std::recursive_mutex& local_socket_list_lock = *new std::recursive_mutex();
-static unsigned local_socket_next_id = 1;
+// adb_trace.h's DLOG indexes the C array adb_trace_severity. Read it through one unchecked
+// accessor so the log statements in this file stay checked.
+__unsafe static bool sockets_trace_on(AdbTrace tag) {
+    return ADB_TRACE_IS_ON(tag, android::base::DEBUG);
+}
+#undef DLOG
+#define DLOG(TAG)                           \
+    if (LIKELY(!sockets_trace_on(TAG))) \
+        ;                                   \
+    else                                    \
+        LOG(DEBUG)
 
-static auto& local_socket_list = *new std::vector<asocket*>();
-
-/* the the list of currently closing local sockets.
-** these have no peer anymore, but still packets to
-** write to their fd.
-*/
-static auto& local_socket_closing_list = *new std::vector<asocket*>();
-
-// Parse the global list of sockets to find one with id |local_id|.
-// If |peer_id| is not 0, also check that it is connected to a peer
-// with id |peer_id|. Returns an asocket handle on success, NULL on failure.
-asocket* find_local_socket(unsigned local_id, unsigned peer_id) {
-    asocket* result = nullptr;
-
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-    for (asocket* s : local_socket_list) {
-        if (s->id != local_id) {
-            continue;
+// The socket lists used to sit behind a std::recursive_mutex. Every caller runs on the fdevent
+// looper thread (handle_packet, the listeners and fdevent callbacks are all dispatched there,
+// and the fdevent_create/add/del calls on each path already CHECK it), so the lock never
+// excluded anything. Its recursion only served close_all_sockets -> close -> remove_socket.
+// (CHECK_LOOPER_THREAD() would state this here, but the checker refuses its read of
+// fdevent_context::looper_thread_id_ even inside __unsafe.)
+//
+// asockets own themselves (their close() frees them) and are reachable only through these
+// lists and raw peer pointers. Checked code has no type for that, so the lists, and the
+// allocation and freeing of asockets, live in this trusted class.
+class __unsafe SocketRegistry {
+  public:
+    __unsafe static asocket* find(unsigned local_id, unsigned peer_id) {
+        for (asocket* s : lists().live) {
+            if (s->id != local_id) {
+                continue;
+            }
+            if (peer_id == 0 || (s->peer && s->peer->id == peer_id)) {
+                return s;
+            }
+            break;
         }
-        if (peer_id == 0 || (s->peer && s->peer->id == peer_id)) {
-            result = s;
-        }
-        break;
+        return nullptr;
     }
 
-    return result;
+    __unsafe static asocket* first_on_transport(atransport* t) {
+        for (asocket* s : lists().live) {
+            if (s->transport == t || (s->peer && s->peer->transport == t)) {
+                return s;
+            }
+        }
+        return nullptr;
+    }
+
+    __unsafe static void install(asocket* s) {
+        Lists& l = lists();
+        s->id = l.next_id++;
+
+        // Socket ids should never be 0.
+        if (l.next_id == 0) {
+            LOG(FATAL) << "local socket id overflow";
+        }
+
+        l.live.push_back(s);
+    }
+
+    __unsafe static void remove(asocket* s) {
+        Lists& l = lists();
+        std::erase(l.live, s);
+        std::erase(l.closing, s);
+    }
+
+    __unsafe static void add_closing(asocket* s) { lists().closing.push_back(s); }
+
+    // No owner a std::unique_ptr could sit in: an asocket is freed by its own close().
+    __unsafe static asocket* make() { return new asocket(); }
+    __unsafe static void free(asocket* s) { delete s; }
+
+  private:
+    struct Lists {
+        unsigned next_id = 1;
+        // Installed local sockets.
+        std::vector<asocket*> live;
+        // Closed local sockets: no peer anymore, but packets still to write to their fd.
+        std::vector<asocket*> closing;
+    };
+
+    // Leaked on purpose, like the globals it replaces, so exit() never runs a destructor.
+    __unsafe static Lists& lists() {
+        static Lists& l = *new Lists();
+        return l;
+    }
+};
+
+// asocket's methods are C function pointers chosen per socket kind (local, remote, smart,
+// daemon service). The checker refuses a call through one because it cannot see what the callee
+// does with the borrow it is given; every such call in this file goes through these four.
+__unsafe static int socket_enqueue(asocket* s, apacket::payload_type data) {
+    return s->enqueue(s, std::move(data));
+}
+__unsafe static void socket_ready(asocket* s) {
+    s->ready(s);
+}
+__unsafe static void socket_shutdown(asocket* s) {
+    s->shutdown(s);
+}
+__unsafe static void socket_close(asocket* s) {
+    s->close(s);
+}
+
+// adb_writev takes a raw iovec array pointing into the queued blocks.
+__unsafe static ssize_t write_packet_queue(int fd, const IOVector& queue) {
+    std::vector<adb_iovec> iov = queue.iovecs();
+    return adb_writev(fd, iov.data(), iov.size());
+}
+
+// adb_read (the sysdeps read) takes a pointer and a length; these give it a checked bound.
+__unsafe static int read_into(int fd, std::span<char> buf) {
+    return adb_read(fd, buf.data(), buf.size());
+}
+__unsafe static int read_into_block(int fd, apacket::payload_type& block, size_t offset) {
+    CHECK_LE(offset, block.size());
+    return adb_read(fd, block.data() + offset, block.size() - offset);
+}
+
+// adbd restarts itself for root:, usb:, tcpip: by exiting; exit() is not on the checked list.
+__unsafe static void exit_for_restart() {
+    exit(0);
+}
+
+asocket* find_local_socket(unsigned local_id, unsigned peer_id) {
+    return SocketRegistry::find(local_id, peer_id);
 }
 
 void install_local_socket(asocket* s) {
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-
-    s->id = local_socket_next_id++;
-
-    // Socket ids should never be 0.
-    if (local_socket_next_id == 0) {
-        LOG(FATAL) << "local socket id overflow";
-    }
-
-    local_socket_list.push_back(s);
+    SocketRegistry::install(s);
 }
 
 void remove_socket(asocket* s) {
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-    for (auto list : {&local_socket_list, &local_socket_closing_list}) {
-        list->erase(std::remove_if(list->begin(), list->end(), [s](asocket* x) { return x == s; }),
-                    list->end());
-    }
+    SocketRegistry::remove(s);
 }
 
 void close_all_sockets(atransport* t) {
-    /* this is a little gross, but since s->close() *will* modify
-    ** the list out from under you, your options are limited.
-    */
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-restart:
-    for (asocket* s : local_socket_list) {
-        if (s->transport == t || (s->peer && s->peer->transport == t)) {
-            s->close(s);
-            goto restart;
-        }
+    // close() takes the socket off the live list (and may close others), so rescan from the
+    // start after each one.
+    while (asocket* s = SocketRegistry::first_on_transport(t)) {
+        socket_close(s);
     }
 }
 
@@ -122,8 +205,7 @@ static SocketFlushResult local_socket_flush_incoming(asocket* s) {
                                                  s->packet_queue.size());
     uint32_t bytes_flushed = 0;
     if (!s->packet_queue.empty()) {
-        std::vector<adb_iovec> iov = s->packet_queue.iovecs();
-        ssize_t rc = adb_writev(s->fd, iov.data(), iov.size());
+        ssize_t rc = write_packet_queue(s->fd, s->packet_queue);
         DLOG(SOCKETS) << android::base::StringPrintf("LS(%u) %s: rc = %zd", s->id, __func__, rc);
         if (rc > 0) {
             bytes_flushed = rc;
@@ -166,7 +248,7 @@ static SocketFlushResult local_socket_flush_incoming(asocket* s) {
 
     // If we sent the last packet of a closing socket, we can now destroy it.
     if (s->closing && !fd_full) {
-        s->close(s);
+        socket_close(s);
         return SocketFlushResult::Destroyed;
     }
 
@@ -182,25 +264,22 @@ static SocketFlushResult local_socket_flush_incoming(asocket* s) {
 // Returns false if the socket has been closed and destroyed as a side-effect of this function.
 static bool local_socket_flush_outgoing(asocket* s) {
     const size_t max_payload = s->get_max_payload();
-    apacket::payload_type data;
-    data.resize(max_payload);
-    char* x = &data[0];
-    size_t avail = max_payload;
+    apacket::payload_type data(max_payload);
+    size_t filled = 0;
     int r = 0;
     int is_eof = 0;
 
-    while (avail > 0) {
-        r = adb_read(s->fd, x, avail);
+    while (filled < max_payload) {
+        r = read_into_block(s->fd, data, filled);
         DLOG(SOCKETS) << android::base::StringPrintf(
                 "LS(%d): post adb_read(fd=%d,...) r=%d (errno=%d) avail=%zu", s->id, s->fd, r,
-                r < 0 ? errno : 0, avail);
+                r < 0 ? errno : 0, max_payload - filled);
         if (r == -1) {
             if (errno == EAGAIN) {
                 break;
             }
         } else if (r > 0) {
-            avail -= r;
-            x += r;
+            filled += r;
             continue;
         }
 
@@ -211,8 +290,8 @@ static bool local_socket_flush_outgoing(asocket* s) {
     DLOG(SOCKETS) << android::base::StringPrintf("LS(%d): fd=%d post avail loop. r=%d is_eof=%d",
                                                  s->id, s->fd, r, is_eof);
 
-    if (avail != max_payload && s->peer) {
-        data.resize(max_payload - avail);
+    if (filled != 0 && s->peer) {
+        data.resize(filled);
 
         // s->peer->enqueue() may call s->close() and free s,
         // so save variables for debug printing below.
@@ -223,7 +302,7 @@ static bool local_socket_flush_outgoing(asocket* s) {
             *s->available_send_bytes -= data.size();
         }
 
-        r = s->peer->enqueue(s->peer, std::move(data));
+        r = socket_enqueue(s->peer, std::move(data));
         DLOG(SOCKETS) << android::base::StringPrintf("LS(%u): fd=%d post peer->enqueue(). r=%d",
                                                      saved_id, saved_fd, r);
 
@@ -255,7 +334,7 @@ static bool local_socket_flush_outgoing(asocket* s) {
 
     if (is_eof) {
         DLOG(SOCKETS) << android::base::StringPrintf(" closing because is_eof=%d", is_eof);
-        s->close(s);
+        socket_close(s);
         return false;
     }
 
@@ -290,6 +369,53 @@ struct ClosingSocket {
     std::chrono::steady_clock::time_point begin;
 };
 
+// Returns true once the closing fd is done (EOF, an error, or the timeout) and can be destroyed.
+static bool drain_closing_socket(int fd, unsigned event,
+                                 std::chrono::steady_clock::time_point begin) {
+    if (event & FDE_READ) {
+        ssize_t rc;
+        std::array<char, BUFSIZ> buf;
+        while ((rc = read_into(fd, buf)) > 0) {
+            continue;
+        }
+
+        if (rc == -1 && errno == EAGAIN) {
+            // There's potentially more data to read.
+            auto duration = std::chrono::steady_clock::now() - begin;
+            if (duration > 1s) {
+                LOG(WARNING) << "timeout expired while reading data after flushing socket, closing";
+            } else {
+                return false;
+            }
+        }
+    } else if (event & FDE_TIMEOUT) {
+        LOG(WARNING) << "timeout expired while flushing socket, closing";
+    }
+
+    // Either there was an error, we hit the end of the socket, or our timeout expired.
+    return true;
+}
+
+// fdevent hands the ClosingSocket back as a void*; the fdevent owns it, and it is freed here
+// together with the fdevent.
+__unsafe static void closing_socket_event(fdevent* fde, unsigned event, void* arg) {
+    auto socket_info = static_cast<ClosingSocket*>(arg);
+    if (drain_closing_socket(fde->fd.get(), event, socket_info->begin)) {
+        fdevent_destroy(fde);
+        delete socket_info;
+    }
+}
+
+__unsafe static void watch_closing_fd(unique_fd fd) {
+    ClosingSocket* socket_info = new ClosingSocket{
+            .begin = std::chrono::steady_clock::now(),
+    };
+
+    fdevent* fde = fdevent_create(fd.release(), closing_socket_event, socket_info);
+    fdevent_add(fde, FDE_READ);
+    fdevent_set_timeout(fde, 1s);
+}
+
 // The standard (RFC 1122 - 4.2.2.13) says that if we call close on a
 // socket while we have pending data, a TCP RST should be sent to the
 // other end to notify it that we didn't read all of its data. However,
@@ -301,44 +427,9 @@ static void deferred_close(unique_fd fd) {
     // Shutdown the socket in the outgoing direction only, so that
     // we don't have the same problem on the opposite end.
     adb_shutdown(fd.get(), SHUT_WR);
-    auto callback = [](fdevent* fde, unsigned event, void* arg) {
-        auto socket_info = static_cast<ClosingSocket*>(arg);
-        if (event & FDE_READ) {
-            ssize_t rc;
-            char buf[BUFSIZ];
-            while ((rc = adb_read(fde->fd.get(), buf, sizeof(buf))) > 0) {
-                continue;
-            }
-
-            if (rc == -1 && errno == EAGAIN) {
-                // There's potentially more data to read.
-                auto duration = std::chrono::steady_clock::now() - socket_info->begin;
-                if (duration > 1s) {
-                    LOG(WARNING)
-                            << "timeout expired while reading data after flushing socket, closing";
-                } else {
-                    return;
-                }
-            }
-        } else if (event & FDE_TIMEOUT) {
-            LOG(WARNING) << "timeout expired while flushing socket, closing";
-        }
-
-        // Either there was an error, we hit the end of the socket, or our timeout expired.
-        fdevent_destroy(fde);
-        delete socket_info;
-    };
-
-    ClosingSocket* socket_info = new ClosingSocket{
-            .begin = std::chrono::steady_clock::now(),
-    };
-
-    fdevent* fde = fdevent_create(fd.release(), callback, socket_info);
-    fdevent_add(fde, FDE_READ);
-    fdevent_set_timeout(fde, 1s);
+    watch_closing_fd(std::move(fd));
 }
 
-// be sure to hold the socket list lock when calling this
 static void local_socket_destroy(asocket* s) {
     int exit_on_close = s->exit_on_close;
 
@@ -347,18 +438,17 @@ static void local_socket_destroy(asocket* s) {
     deferred_close(fdevent_release(s->fde));
 
     remove_socket(s);
-    delete s;
+    SocketRegistry::free(s);
 
     if (exit_on_close) {
         DLOG(SOCKETS) << "local_socket_destroy: exiting";
-        exit(0);
+        exit_for_restart();
     }
 }
 
 static void local_socket_close(asocket* s) {
     DLOG(SOCKETS) << android::base::StringPrintf("entered local_socket_close. LS(%d) fd=%d", s->id,
                                                  s->fd);
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
     if (s->peer) {
         DLOG(SOCKETS) << android::base::StringPrintf(
                 "LS(%d): closing peer. peer->id=%d peer->fd=%d", s->id, s->peer->id, s->peer->fd);
@@ -367,10 +457,10 @@ static void local_socket_close(asocket* s) {
          * of the local socket they're connected to, to send a CLOSE()
          * protocol event. */
         if (s->peer->shutdown) {
-            s->peer->shutdown(s->peer);
+            socket_shutdown(s->peer);
         }
         s->peer->peer = nullptr;
-        s->peer->close(s->peer);
+        socket_close(s->peer);
         s->peer = nullptr;
     }
 
@@ -392,12 +482,11 @@ static void local_socket_close(asocket* s) {
     remove_socket(s);
     DLOG(SOCKETS) << android::base::StringPrintf("LS(%d): put on socket_closing_list fd=%d", s->id,
                                                  s->fd);
-    local_socket_closing_list.push_back(s);
+    SocketRegistry::add_closing(s);
     CHECK_EQ(FDE_WRITE, s->fde->state & FDE_WRITE);
 }
 
-static void local_socket_event_func(int fd, unsigned ev, void* _s) {
-    asocket* s = reinterpret_cast<asocket*>(_s);
+static void local_socket_event(asocket* s, int fd, unsigned ev) {
     DLOG(SOCKETS) << android::base::StringPrintf("LS(%d): event_func(fd=%d(==%d), ev=%04x)", s->id,
                                                  s->fd, fd, ev);
 
@@ -433,6 +522,11 @@ static void local_socket_event_func(int fd, unsigned ev, void* _s) {
     }
 }
 
+// fdevent hands the socket back as a void*.
+__unsafe static void local_socket_event_func(int fd, unsigned ev, void* _s) {
+    local_socket_event(reinterpret_cast<asocket*>(_s), fd, ev);
+}
+
 void local_socket_ack(asocket* s, std::optional<int32_t> acked_bytes) {
     // acked_bytes can be negative!
     //
@@ -452,17 +546,17 @@ void local_socket_ack(asocket* s, std::optional<int32_t> acked_bytes) {
         // This can't (reasonably) overflow: available_send_bytes is 64-bit.
         *s->available_send_bytes += *acked_bytes;
         if (*s->available_send_bytes > 0) {
-            s->ready(s);
+            socket_ready(s);
         }
     } else {
         DLOG(SOCKETS) << android::base::StringPrintf("LS(%d) received ack", s->id);
-        s->ready(s);
+        socket_ready(s);
     }
 }
 
 asocket* create_local_socket(unique_fd ufd) {
     int fd = ufd.release();
-    asocket* s = new asocket();
+    asocket* s = SocketRegistry::make();
     s->fd = fd;
     s->enqueue = local_socket_enqueue;
     s->ready = local_socket_ready;
@@ -553,13 +647,15 @@ static void remote_socket_close(asocket* s) {
         s->peer->peer = nullptr;
         DLOG(SOCKETS) << android::base::StringPrintf(
                 "RS(%d) peer->close()ing peer->id=%d peer->fd=%d", s->id, s->peer->id, s->peer->fd);
-        s->peer->close(s->peer);
+        socket_close(s->peer);
+        // close() freed the peer; the log line below must not read it.
+        s->peer = nullptr;
     }
     DLOG(SOCKETS) << android::base::StringPrintf(
             "entered remote_socket_close RS(%d) CLOSE fd=%d peer->fd=%d", s->id, s->fd,
             s->peer ? s->peer->fd : -1);
     DLOG(SOCKETS) << android::base::StringPrintf("RS(%d): closed", s->id);
-    delete s;
+    SocketRegistry::free(s);
 }
 
 // Create a remote socket to exchange packets with a remote service through transport
@@ -570,7 +666,7 @@ asocket* create_remote_socket(unsigned id, atransport* t) {
     if (id == 0) {
         LOG(FATAL) << "invalid remote socket id (0)";
     }
-    asocket* s = new asocket();
+    asocket* s = SocketRegistry::make();
     s->id = id;
     s->enqueue = remote_socket_enqueue;
     s->ready = remote_socket_ready;
@@ -605,7 +701,9 @@ void connect_to_remote(asocket* s, std::string_view destination) {
     // adbd used to expect a null-terminated string.
     // Keep doing so to maintain backward compatibility.
     p->payload.resize(destination.size() + 1);
-    memcpy(p->payload.data(), destination.data(), destination.size());
+    for (size_t i = 0; i < destination.size(); ++i) {
+        p->payload[i] = destination[i];
+    }
     p->payload[destination.size()] = '\0';
     p->msg.data_length = p->payload.size();
 
@@ -622,7 +720,7 @@ static void local_socket_ready_notify(asocket* s) {
     s->shutdown = nullptr;
     s->close = local_socket_close;
     SendOkay(s->fd);
-    s->ready(s);
+    socket_ready(s);
 }
 
 /* this is used by magic sockets to rig local sockets to
@@ -633,14 +731,14 @@ static void local_socket_close_notify(asocket* s) {
     s->shutdown = nullptr;
     s->close = local_socket_close;
     SendFail(s->fd, "closed");
-    s->close(s);
+    socket_close(s);
 }
 
-static unsigned unhex(const char* s, int len) {
+static unsigned unhex(std::string_view s) {
     unsigned n = 0, c;
 
-    while (len-- > 0) {
-        switch ((c = *s++)) {
+    for (char ch : s) {
+        switch ((c = ch)) {
             case '0':
             case '1':
             case '2':
@@ -679,74 +777,107 @@ static unsigned unhex(const char* s, int len) {
     return n;
 }
 
+// The rest of |s| after |prefix|, or nullopt if |s| does not start with it.
+static std::optional<std::string_view> strip_prefix(std::string_view s [[clang::lifetimebound]],
+                                                    std::string_view prefix) {
+    if (!s.starts_with(prefix)) {
+        return std::nullopt;
+    }
+    return s.substr(prefix.size());
+}
+
+// Same as ParseUint(&id, s, &rest): a run of decimal digits at the start of |s|, failing on
+// none or on overflow. Returns the number of characters it used.
+static std::optional<size_t> parse_transport_id(std::string_view s, TransportId& id) {
+    TransportId value = 0;
+    size_t i = 0;
+    for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+        TransportId digit = s[i] - '0';
+        if (value > (std::numeric_limits<TransportId>::max() - digit) / 10) {
+            return std::nullopt;
+        }
+        value = value * 10 + digit;
+    }
+    if (i == 0) {
+        return std::nullopt;
+    }
+    id = value;
+    return i;
+}
+#endif
+
 namespace internal {
+
+#if ADB_HOST
+// Moves |count| bytes from the front of |command| into the serial; returns the rest.
+static std::string_view consume(std::string_view command [[clang::lifetimebound]],
+                                size_t& serial_size, size_t count) {
+    CHECK_LE(count, command.size());
+    serial_size += count;
+    return command.substr(count);
+}
+
+// The serial ends with the ':' that separates it from the command.
+static std::optional<size_t> finish(std::string_view full_service, size_t serial_size,
+                                    std::string_view command) {
+    if (serial_size == 0 || command.empty()) {
+        return std::nullopt;
+    }
+
+    CHECK_EQ(':', full_service[serial_size - 1]);
+    return serial_size;
+}
 
 // Parses a host service string of the following format:
 //   * [tcp:|udp:]<serial>[:<port>]:<command>
 //   * <prefix>:<serial>:<command>
 // Where <port> must be a base-10 number and <prefix> may be any of {usb,product,model,device}.
-bool parse_host_service(std::string_view* out_serial, std::string_view* out_command,
-                        std::string_view full_service) {
+//
+// The serial is always a prefix of |full_service| and the command the rest after one ':', so
+// this returns where the command starts: the serial is full_service.substr(0, n - 1) and the
+// command full_service.substr(n).
+static std::optional<size_t> host_service_command_start(std::string_view full_service) {
     if (full_service.empty()) {
-        return false;
+        return std::nullopt;
     }
 
-    std::string_view serial;
+    // Bytes of |full_service| consumed into the serial so far; |command| is the rest.
+    size_t serial_size = 0;
     std::string_view command = full_service;
-    // Remove |count| bytes from the beginning of command and add them to |serial|.
-    auto consume = [&full_service, &serial, &command](size_t count) {
-        CHECK_LE(count, command.size());
-        if (!serial.empty()) {
-            CHECK_EQ(serial.data() + serial.size(), command.data());
-        }
 
-        serial = full_service.substr(0, serial.size() + count);
-        command.remove_prefix(count);
-    };
-
-    // Remove the trailing : from serial, and assign the values to the output parameters.
-    auto finish = [out_serial, out_command, &serial, &command] {
-        if (serial.empty() || command.empty()) {
-            return false;
-        }
-
-        CHECK_EQ(':', serial.back());
-        serial.remove_suffix(1);
-
-        *out_serial = serial;
-        *out_command = command;
-        return true;
-    };
-
-    static constexpr std::string_view prefixes[] = {
+    static constexpr std::array<std::string_view, 5> prefixes = {
             "usb:", "product:", "model:", "device:", "localfilesystem:"};
     for (std::string_view prefix : prefixes) {
         if (command.starts_with(prefix)) {
-            consume(prefix.size());
+            command = consume(command, serial_size, prefix.size());
 
             size_t offset = command.find_first_of(':');
             if (offset == std::string::npos) {
-                return false;
+                return std::nullopt;
             }
-            consume(offset + 1);
-            return finish();
+            command = consume(command, serial_size, offset + 1);
+            return finish(full_service, serial_size, command);
         }
     }
 
     // For fastboot compatibility, ignore protocol prefixes.
     if (command.starts_with("tcp:") || command.starts_with("udp:")) {
-        consume(4);
+        command = consume(command, serial_size, 4);
         if (command.empty()) {
-            return false;
+            return std::nullopt;
         }
     }
     if (command.starts_with("vsock:")) {
         // vsock serials are vsock:cid:port, which have an extra colon compared to tcp.
         size_t next_colon = command.find(':');
         if (next_colon == std::string::npos) {
-            return false;
+            return std::nullopt;
         }
-        consume(next_colon + 1);
+        command = consume(command, serial_size, next_colon + 1);
+        // "vsock:" alone leaves nothing, and command[0] below would read past the end.
+        if (command.empty()) {
+            return std::nullopt;
+        }
     }
 
     bool found_address = false;
@@ -755,15 +886,15 @@ bool parse_host_service(std::string_view* out_serial, std::string_view* out_comm
         // network address so it will always have the [] delimiters.
         size_t ipv6_end = command.find_first_of(']');
         if (ipv6_end != std::string::npos) {
-            consume(ipv6_end + 1);
+            command = consume(command, serial_size, ipv6_end + 1);
             if (command.empty()) {
                 // Nothing after the IPv6 address.
-                return false;
+                return std::nullopt;
             } else if (command[0] != ':') {
                 // Garbage after the IPv6 address.
-                return false;
+                return std::nullopt;
             }
-            consume(1);
+            command = consume(command, serial_size, 1);
             found_address = true;
         }
     }
@@ -772,9 +903,9 @@ bool parse_host_service(std::string_view* out_serial, std::string_view* out_comm
         // Scan ahead to the next colon.
         size_t offset = command.find_first_of(':');
         if (offset == std::string::npos) {
-            return false;
+            return std::nullopt;
         }
-        consume(offset + 1);
+        command = consume(command, serial_size, offset + 1);
     }
 
     // We're either at the beginning of a port, or the command itself.
@@ -782,12 +913,12 @@ bool parse_host_service(std::string_view* out_serial, std::string_view* out_comm
     size_t next_colon = command.find_first_of(':');
     if (next_colon == std::string::npos) {
         // No colon, we must be at the command.
-        return finish();
+        return finish(full_service, serial_size, command);
     }
 
     bool port_valid = true;
     if (command.size() <= next_colon) {
-        return false;
+        return std::nullopt;
     }
 
     std::string_view port = command.substr(0, next_colon);
@@ -800,12 +931,35 @@ bool parse_host_service(std::string_view* out_serial, std::string_view* out_comm
     }
 
     if (port_valid) {
-        consume(next_colon + 1);
+        command = consume(command, serial_size, next_colon + 1);
     }
-    return finish();
+    return finish(full_service, serial_size, command);
 }
 
+bool parse_host_service(std::string_view* out_serial, std::string_view* out_command,
+                        std::string_view full_service) {
+    std::optional<size_t> start = host_service_command_start(full_service);
+    if (!start) {
+        return false;
+    }
+    // This pointer-out form is kept for socket_test.cpp; adb itself calls the function above.
+    __unsafe {
+        *out_serial = full_service.substr(0, *start - 1);
+        *out_command = full_service.substr(*start);
+    }
+    return true;
+}
+#endif
+
 }  // namespace internal
+
+#if ADB_HOST
+// Closes the smart socket, and with it the local socket enqueueing to it, and returns the -1
+// that tells that local socket so.
+static int smart_socket_fail(asocket* s) {
+    socket_close(s);
+    return -1;
+}
 
 static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
     std::string_view service;
@@ -815,11 +969,9 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
 
     DLOG(SOCKETS) << android::base::StringPrintf("SS(%d): enqueue %zu", s->id, data.size());
 
-    if (s->smart_socket_data.empty()) {
-        // TODO: Make this an IOVector?
-        s->smart_socket_data.assign(data.begin(), data.end());
-    } else {
-        std::copy(data.begin(), data.end(), std::back_inserter(s->smart_socket_data));
+    // TODO: Make this an IOVector?
+    for (size_t i = 0; i < data.size(); ++i) {
+        s->smart_socket_data.push_back(data[i]);
     }
 
     /* don't bother if we can't decode the length */
@@ -827,10 +979,10 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
         return 0;
     }
 
-    uint32_t len = unhex(s->smart_socket_data.data(), 4);
+    uint32_t len = unhex(std::string_view(s->smart_socket_data).substr(0, 4));
     if (len == 0 || len > MAX_PAYLOAD) {
         DLOG(SOCKETS) << android::base::StringPrintf("SS(%d): bad size (%u)", s->id, len);
-        goto fail;
+        return smart_socket_fail(s);
     }
 
     DLOG(SOCKETS) << android::base::StringPrintf("SS(%d): len is %u", s->id, len);
@@ -841,36 +993,52 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
         return 0;
     }
 
-    s->smart_socket_data[len + 4] = 0;
+    // Terminate the request for the log line below. When len + 4 == size() that byte is
+    // already the string's terminator.
+    if (len + 4 < s->smart_socket_data.size()) {
+        s->smart_socket_data.at(len + 4) = 0;
+    }
 
     DLOG(SOCKETS) << android::base::StringPrintf("SS(%d): '%s'", s->id,
-                                                 (char*)(s->smart_socket_data.data() + 4));
+                                                 s->smart_socket_data.substr(4, len).c_str());
 
     service = std::string_view(s->smart_socket_data).substr(4);
 
     DLOG(SERVICES) << "service request: '" << service << "'";
 
     // TODO: These should be handled in handle_host_request.
-    if (android::base::ConsumePrefix(&service, "host-serial:")) {
+    if (auto rest = strip_prefix(service, "host-serial:")) {
         // serial number should follow "host:" and could be a host:port string.
-        if (!internal::parse_host_service(&serial, &service, service)) {
-            LOG(ERROR) << "SS(" << s->id << "): failed to parse host service: " << service;
-            goto fail;
+        std::string_view full_service = *rest;
+        std::optional<size_t> start = internal::host_service_command_start(full_service);
+        if (!start) {
+            LOG(ERROR) << "SS(" << s->id << "): failed to parse host service: " << full_service;
+            return smart_socket_fail(s);
         }
-    } else if (android::base::ConsumePrefix(&service, "host-transport-id:")) {
-        if (!ParseUint(&transport_id, service, &service)) {
+        serial = full_service.substr(0, *start - 1);
+        service = full_service.substr(*start);
+    } else if (auto rest = strip_prefix(service, "host-transport-id:")) {
+        service = *rest;
+        std::optional<size_t> digits = parse_transport_id(service, transport_id);
+        if (!digits) {
             LOG(ERROR) << "SS(" << s->id << "): failed to parse host transport id: " << service;
             return -1;
         }
-        if (!android::base::ConsumePrefix(&service, ":")) {
+        service = service.substr(*digits);
+        if (auto command = strip_prefix(service, ":")) {
+            service = *command;
+        } else {
             LOG(ERROR) << "SS(" << s->id << "): host-transport-id without command";
             return -1;
         }
-    } else if (android::base::ConsumePrefix(&service, "host-usb:")) {
+    } else if (auto rest = strip_prefix(service, "host-usb:")) {
+        service = *rest;
         type = kTransportUsb;
-    } else if (android::base::ConsumePrefix(&service, "host-local:")) {
+    } else if (auto rest = strip_prefix(service, "host-local:")) {
+        service = *rest;
         type = kTransportLocal;
-    } else if (android::base::ConsumePrefix(&service, "host:")) {
+    } else if (auto rest = strip_prefix(service, "host:")) {
+        service = *rest;
         type = kTransportAny;
     } else {
         service = std::string_view{};
@@ -881,14 +1049,22 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
 
         // Some requests are handled immediately -- in that case the handle_host_request() routine
         // has sent the OKAY or FAIL message and all we have to do is clean up.
+        //
+        // service and serial view s->smart_socket_data, and handle_host_request also gets s;
+        // copying them keeps the views out of a call that could change s.
+        // host_service_to_socket below gets the copies too: its result is assumed to borrow its
+        // arguments, and s (which the views point into) is freed before s2 is last used.
+        std::string service_copy(service);
+        std::string serial_copy(serial);
+        int reply_fd = s->peer->fd;
         auto host_request_result = handle_host_request(
-                service, type, serial.empty() ? nullptr : std::string(serial).c_str(), transport_id,
-                s->peer->fd, s);
+                service_copy, type, serial_copy.empty() ? nullptr : serial_copy.c_str(),
+                transport_id, reply_fd, s);
 
         switch (host_request_result) {
             case HostRequestResult::Handled:
-                DLOG(SERVICES) << "SS(" << s->id << "): handled host service '" << service << "'";
-                goto fail;
+                DLOG(SERVICES) << "SS(" << s->id << "): handled host service '" << service_copy << "'";
+                return smart_socket_fail(s);
 
             case HostRequestResult::SwitchedTransport:
                 DLOG(SOCKETS) << android::base::StringPrintf("SS(%d): okay transport", s->id);
@@ -904,13 +1080,13 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
         ** and tear down here.
         */
         // TODO: Convert to string_view.
-        s2 = host_service_to_socket(service, serial, transport_id);
+        s2 = host_service_to_socket(service_copy, serial_copy, transport_id);
         if (s2 == nullptr) {
-            DLOG(SERVICES) << "SS(" << s->id << "): couldn't create host service '" << service
+            DLOG(SERVICES) << "SS(" << s->id << "): couldn't create host service '" << service_copy
                            << "'";
-            std::string msg = std::string("unknown host service '") + std::string(service) + "'";
+            std::string msg = std::string("unknown host service '") + service_copy + "'";
             SendFail(s->peer->fd, msg);
-            goto fail;
+            return smart_socket_fail(s);
         }
 
         /* we've connected to a local host service,
@@ -929,22 +1105,22 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
         s2->peer = s->peer;
         s->peer = nullptr;
         DLOG(SOCKETS) << android::base::StringPrintf("SS(%d): okay", s->id);
-        s->close(s);
+        socket_close(s);
 
         /* initial state is "ready" */
-        s2->ready(s2);
+        socket_ready(s2);
         return 0;
     }
 
     if (!s->transport) {
         SendFail(s->peer->fd, "device offline (no transport)");
-        goto fail;
+        return smart_socket_fail(s);
     } else if (!ConnectionStateIsOnline(s->transport->GetConnectionState())) {
         /* if there's no remote we fail the connection
          ** right here and terminate it
          */
         SendFail(s->peer->fd, "device offline (transport offline)");
-        goto fail;
+        return smart_socket_fail(s);
     }
 
     /* instrument our peer to pass the success or fail
@@ -961,16 +1137,8 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
 
     connect_to_remote(s->peer, std::string_view(s->smart_socket_data).substr(4));
     s->peer = nullptr;
-    s->close(s);
+    socket_close(s);
     return 1;
-
-fail:
-    /* we're going to close our peer as a side-effect, so
-    ** return -1 to signal that state to the local socket
-    ** who is enqueueing against us
-    */
-    s->close(s);
-    return -1;
 }
 
 static void smart_socket_ready(asocket* s) {
@@ -981,15 +1149,15 @@ static void smart_socket_close(asocket* s) {
     DLOG(SOCKETS) << android::base::StringPrintf("SS(%d): closed", s->id);
     if (s->peer) {
         s->peer->peer = nullptr;
-        s->peer->close(s->peer);
+        socket_close(s->peer);
         s->peer = nullptr;
     }
-    delete s;
+    SocketRegistry::free(s);
 }
 
 static asocket* create_smart_socket() {
     DLOG(SOCKETS) << "Creating smart socket";
-    asocket* s = new asocket();
+    asocket* s = SocketRegistry::make();
     s->enqueue = smart_socket_enqueue;
     s->ready = smart_socket_ready;
     s->shutdown = nullptr;
@@ -1004,7 +1172,7 @@ void connect_to_smartsocket(asocket* s) {
     asocket* ss = create_smart_socket();
     s->peer = ss;
     ss->peer = s;
-    s->ready(s);
+    socket_ready(s);
 }
 #endif
 
