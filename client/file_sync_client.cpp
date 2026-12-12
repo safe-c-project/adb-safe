@@ -1630,6 +1630,11 @@ bool do_sync_push(const std::vector<const char*>& srcs_in, const char* dst_in, b
 
     std::vector<std::string> srcs = from_c(srcs_in);
     std::string dst = from_c(dst_in);
+    // An empty destination ("$UNSET_VAR") would become "/" in ensure_trailing_separators.
+    if (dst.empty()) {
+        sc.Error("destination path is empty");
+        return false;
+    }
 
     bool success = true;
     bool dst_exists;
@@ -1843,6 +1848,11 @@ bool do_sync_pull(const std::vector<const char*>& srcs_in, const char* dst_in, b
 
     std::vector<std::string> srcs = from_c(srcs_in);
     std::string dst = from_c(dst_in);
+    // An empty destination ("$UNSET_VAR") would become "/" in ensure_trailing_separators.
+    if (dst.empty()) {
+        sc.Error("destination path is empty");
+        return false;
+    }
     std::optional<std::string> name;
     if (name_in != nullptr) name = from_c(name_in);
 
