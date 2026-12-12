@@ -648,6 +648,8 @@ static void remote_socket_close(asocket* s) {
         DLOG(SOCKETS) << android::base::StringPrintf(
                 "RS(%d) peer->close()ing peer->id=%d peer->fd=%d", s->id, s->peer->id, s->peer->fd);
         socket_close(s->peer);
+        // close() freed the peer; the log line below must not read it.
+        s->peer = nullptr;
     }
     DLOG(SOCKETS) << android::base::StringPrintf(
             "entered remote_socket_close RS(%d) CLOSE fd=%d peer->fd=%d", s->id, s->fd,
@@ -872,6 +874,10 @@ static std::optional<size_t> host_service_command_start(std::string_view full_se
             return std::nullopt;
         }
         command = consume(command, serial_size, next_colon + 1);
+        // "vsock:" alone leaves nothing, and command[0] below would read past the end.
+        if (command.empty()) {
+            return std::nullopt;
+        }
     }
 
     bool found_address = false;
