@@ -173,9 +173,6 @@ unique_fd execute_abb_command(std::string_view command);
 #endif
 
 bool handle_forward_request(const char* service, atransport* transport, int reply_fd);
-bool handle_forward_request(const char* service,
-                            std::function<atransport*(std::string* error)> transport_acquirer,
-                            int reply_fd);
 
 /* packet allocator */
 apacket* get_apacket();
