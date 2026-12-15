@@ -420,8 +420,10 @@ class atransport : public enable_weak_from_this<atransport> {
     // A set of features transmitted in the banner with the initial connection.
     // This is stored in the banner as 'features=feature0,feature1,etc'.
     FeatureSet features_;
-    int protocol_version;
-    size_t max_payload;
+    // Atomic: update_version writes them on the main thread (CNXN) while the read thread
+    // checks each header against max_payload (check_header).
+    std::atomic<int> protocol_version;
+    std::atomic<size_t> max_payload;
 
     // A list of adisconnect callbacks called when the transport is kicked.
     std::list<adisconnect*> disconnects_;
