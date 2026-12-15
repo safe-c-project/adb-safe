@@ -240,15 +240,18 @@ class ConnectionWaitable {
     // thread.
     //
     // Returns true if the CNXN packet was received in a timely fashion, false
-    // otherwise.
-    bool WaitForConnection(std::chrono::milliseconds timeout);
+    // otherwise. If |state| is not null, it gets the transport's state as it
+    // was when the connection was established: the transport itself may be
+    // gone by the time the wait returns.
+    bool WaitForConnection(std::chrono::milliseconds timeout, ConnectionState* state = nullptr);
 
     // Can be called from any thread when the connection stops being pending.
     // Only the first invocation will be acknowledged, the rest will be no-ops.
-    void SetConnectionEstablished(bool success);
+    void SetConnectionEstablished(bool success, ConnectionState state = kCsAny);
 
   private:
     bool connection_established_ GUARDED_BY(mutex_) = false;
+    ConnectionState state_ GUARDED_BY(mutex_) = kCsAny;
     bool connection_established_ready_ GUARDED_BY(mutex_) = false;
     std::mutex mutex_;
     std::condition_variable cv_;

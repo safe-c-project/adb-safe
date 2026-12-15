@@ -1106,20 +1106,24 @@ atransport* acquire_one_transport(TransportType type, const char* transport_name
     return result;
 }
 
-bool ConnectionWaitable::WaitForConnection(std::chrono::milliseconds timeout) {
+bool ConnectionWaitable::WaitForConnection(std::chrono::milliseconds timeout,
+                                           ConnectionState* state) {
     std::unique_lock<std::mutex> lock(mutex_);
     ScopedLockAssertion assume_locked(mutex_);
-    return cv_.wait_for(lock, timeout, [&]() REQUIRES(mutex_) {
+    bool established = cv_.wait_for(lock, timeout, [&]() REQUIRES(mutex_) {
         return connection_established_ready_;
     }) && connection_established_;
+    if (state) *state = state_;
+    return established;
 }
 
-void ConnectionWaitable::SetConnectionEstablished(bool success) {
+void ConnectionWaitable::SetConnectionEstablished(bool success, ConnectionState state) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (connection_established_ready_) return;
         connection_established_ready_ = true;
         connection_established_ = success;
+        state_ = state;
         DLOG(TRANSPORT) << android::base::StringPrintf("connection established with %d", success);
     }
     cv_.notify_one();
@@ -1413,7 +1417,7 @@ bool atransport::MatchesTarget(const std::string& target) const {
 }
 
 void atransport::SetConnectionEstablished(bool success) {
-    connection_waitable_->SetConnectionEstablished(success);
+    connection_waitable_->SetConnectionEstablished(success, GetConnectionState());
 }
 
 ReconnectResult atransport::Reconnect() {
@@ -1644,12 +1648,15 @@ bool register_socket_transport(unique_fd s, std::string transport_name, int port
     }
 
 #if ADB_HOST
-    if (!waitable->WaitForConnection(std::chrono::seconds(10))) {
+    // Not t->GetConnectionState(): once the waitable is set, the main thread may kick and
+    // delete t (adb disconnect from another client) before this thread runs.
+    ConnectionState state = kCsAny;
+    if (!waitable->WaitForConnection(std::chrono::seconds(10), &state)) {
         if (error) *error = ETIMEDOUT;
         return false;
     }
 
-    if (t->GetConnectionState() == kCsUnauthorized) {
+    if (state == kCsUnauthorized) {
         if (error) *error = EPERM;
         return false;
     }
