@@ -554,7 +554,26 @@ bool FdConnection::DoTlsHandshake(RSA* key, std::string*) {
     // Allow any server certificate
     tls_->SetCertVerifyCallback([](X509_STORE_CTX*) { return 1; });
 
+    // Time the handshake out as adbd does: BlockingConnectionAdapter holds its mutex for the
+    // whole handshake, so a peer that sends STLS and then stalls would block every Kick() and
+    // Stop() of this transport, and with them the fdevent thread, for as long as it stalls.
+    struct timeval timeout;
+    timeout.tv_sec = 3;
+    timeout.tv_usec = 0;
+    if (adb_setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+        PLOG(ERROR) << "failed to set TLS handshake read timeout";
+    }
+    if (adb_setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+        PLOG(ERROR) << "failed to set TLS handshake write timeout";
+    }
+
     auto err = tls_->DoHandshake();
+
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 0;
+    adb_setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    adb_setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
     if (err == TlsError::Success) {
         return true;
     }
