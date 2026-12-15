@@ -566,7 +566,7 @@ void handle_packet(apacket* p, atransport* t) {
                     acked_bytes = value;
                 } else if (p->payload.size() != 0) {
                     LOG(ERROR) << "invalid A_OKAY payload size: " << p->payload.size();
-                    return;
+                    break;
                 }
 
                 if (s->peer == nullptr) {
