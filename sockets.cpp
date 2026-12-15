@@ -851,7 +851,7 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
     DLOG(SOCKETS) << android::base::StringPrintf("SS(%d): '%s'", s->id,
                                                  (char*)(s->smart_socket_data.data() + 4));
 
-    service = std::string_view(s->smart_socket_data).substr(4);
+    service = std::string_view(s->smart_socket_data).substr(4, len);
 
     DLOG(SERVICES) << "service request: '" << service << "'";
 
@@ -964,7 +964,7 @@ static int smart_socket_enqueue(asocket* s, apacket::payload_type data) {
     /* give them our transport and upref it */
     s->peer->transport = s->transport;
 
-    connect_to_remote(s->peer, std::string_view(s->smart_socket_data).substr(4));
+    connect_to_remote(s->peer, std::string_view(s->smart_socket_data).substr(4, len));
     s->peer = nullptr;
     s->close(s);
     return 1;
