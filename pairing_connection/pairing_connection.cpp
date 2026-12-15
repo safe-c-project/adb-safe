@@ -34,6 +34,11 @@
 
 #include "pairing.pb.h"
 
+// A protobuf built with abseil (Homebrew's) includes absl/log/log.h from pairing.pb.h, and its
+// LOG replaces libbase's: this file's errors then go to absl's stderr sink instead of the adb log.
+#undef LOG
+#define LOG(severity) LOGGING_PREAMBLE(severity) && LOG_STREAM(severity)
+
 using namespace adb;
 using android::base::unique_fd;
 using TlsError = tls::TlsConnection::TlsError;
