@@ -784,6 +784,12 @@ class SyncConnection {
     }
 
     bool ReportCopyFailure(const std::string& from, const std::string& to, const syncmsg& msg) {
+        if (msg.status.msglen > SYNC_DATA_MAX) {
+            Error("failed to copy '%s' to '%s'; too-long message length from daemon: msglen = "
+                  "%" PRIu32,
+                  from.c_str(), to.c_str(), msg.status.msglen);
+            return false;
+        }
         std::vector<char> buf(msg.status.msglen + 1);
         if (!ReadFdExactly(fd, &buf[0], msg.status.msglen)) {
             Error("failed to copy '%s' to '%s'; failed to read reason (!): %s", from.c_str(),
