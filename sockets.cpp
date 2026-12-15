@@ -747,6 +747,9 @@ bool parse_host_service(std::string_view* out_serial, std::string_view* out_comm
             return false;
         }
         consume(next_colon + 1);
+        if (command.empty()) {
+            return false;
+        }
     }
 
     bool found_address = false;
