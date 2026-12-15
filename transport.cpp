@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -69,15 +70,256 @@ using namespace std::string_literals;
 using android::base::ScopedLockAssertion;
 using TlsError = TlsConnection::TlsError;
 
+#ifndef __SAFE_CXX__
+#define __unsafe
+#endif
+
+// adb_trace.h's DLOG indexes the C array adb_trace_severity. Read it through one unchecked
+// accessor so the log statements in this file stay checked.
+__unsafe static bool transport_trace_on(AdbTrace tag) {
+    return ADB_TRACE_IS_ON(tag, android::base::DEBUG);
+}
+#undef DLOG
+#define DLOG(TAG)                         \
+    if (LIKELY(!transport_trace_on(TAG))) \
+        ;                                 \
+    else                                  \
+        LOG(DEBUG)
+
+// CHECK_LOOPER_THREAD() reads fdevent_context::looper_thread_id_, which the checker refuses
+// even inside __unsafe (PORT.md, sockets.cpp finding 6). A pointer to member is not a member
+// expression, so the read goes through one here and the assertions stay.
+__unsafe static void check_looper_thread(bool on_looper) {
+    constexpr auto field = &fdevent_context::looper_thread_id_;
+    const std::optional<uint64_t>& id = fdevent_get_ambient()->*field;
+    if (!id) return;
+    if (on_looper) {
+        CHECK_EQ(*id, android::base::GetThreadId());
+    } else {
+        CHECK_NE(*id, android::base::GetThreadId());
+    }
+}
+#undef CHECK_LOOPER_THREAD
+#undef CHECK_NOT_LOOPER_THREAD
+#define CHECK_LOOPER_THREAD() check_looper_thread(true)
+#define CHECK_NOT_LOOPER_THREAD() check_looper_thread(false)
+
 static void remove_transport(atransport* transport);
 static void transport_destroy(atransport* transport);
 
-static auto& transport_lock = *new std::recursive_mutex();
-// When a tranport is created, it is not started yet (and in the case of the host side, it has
-// not yet sent CNXN). These transports are staged in the pending list.
-static auto& pending_list = *new std::list<atransport*>();
-// TODO: unordered_map<TransportId, atransport*>
-static auto& transport_list = *new std::list<atransport*>();
+// An atransport's Connection is shared through std::shared_ptr by the transport, the reconnect
+// thread and the TLS handshake threads, and each implementation synchronizes itself
+// (BlockingConnectionAdapter with its mutex). The checker refuses a non-const call through a
+// shared_ptr unless the class is a monitor, which a class with subclasses cannot be, and it treats
+// the shared_ptr as a borrow because Connection keeps a raw atransport*. These forwarders are
+// where that trust is stated.
+struct __unsafe ConnectionOf{
+        __unsafe static void set_transport_to_self(atransport * t){t->connection()->SetTransport(t);
+}
+__unsafe static void clear_transport(atransport* t) {
+    t->connection()->SetTransport(nullptr);
+}
+__unsafe static bool start(atransport* t) {
+    return t->connection()->Start();
+}
+__unsafe static void stop(atransport* t) {
+    t->connection()->Stop();
+}
+__unsafe static void reset(atransport* t) {
+    t->connection()->Reset();
+}
+__unsafe static bool write(atransport* t, std::unique_ptr<apacket> p) {
+    return t->connection()->Write(std::move(p));
+}
+__unsafe static bool supports_detach(atransport* t) {
+    return t->connection()->SupportsDetach();
+}
+__unsafe static bool attach(atransport* t, std::string* error) {
+    return t->connection()->Attach(error);
+}
+__unsafe static bool detach(atransport* t, std::string* error) {
+    return t->connection()->Detach(error);
+}
+__unsafe static uint64_t negotiated_speed(const atransport* t) {
+    return const_cast<atransport*>(t)->connection()->NegotiatedSpeedMbps();
+}
+__unsafe static uint64_t max_speed(const atransport* t) {
+    return const_cast<atransport*>(t)->connection()->MaxSpeedMbps();
+}
+#if ADB_HOST
+__unsafe static bool should_start_detached(atransport* t) {
+    return attached_devices.ShouldStartDetached(*t->connection());
+}
+#endif
+}
+;
+
+// atransports are owned by these lists in all but name: they are created by `new` when a device
+// shows up and freed by fdevent_unregister_transport on the main thread. Checked code has no
+// owner type for that (other threads hold raw atransport* while they live), so the lists, the
+// lock and the new/delete live in this trusted class. The lock is still recursive:
+// transport_destroy holds it across Stop() and TrackTransport(), and kick_transport across Kick().
+class __unsafe TransportRegistry {
+  public:
+    // By-value parameters: the checker takes a result to borrow from any reference argument.
+    __unsafe static atransport* make_local() { return new atransport(kTransportLocal, kCsOffline); }
+    __unsafe static atransport* make_usb(ConnectionState state) {
+        return new atransport(kTransportUsb, state);
+    }
+    __unsafe static void free(atransport* t) { delete t; }
+
+    // Runs f(t) with the lock held.
+    template <class F>
+    __unsafe static void locked(atransport* t, [[clang::noescape]] const F& f) {
+        std::lock_guard<std::recursive_mutex> lock(lists().lock);
+        f(t);
+    }
+
+    // Calls f on each registered transport (then each pending one, if asked) with the lock held,
+    // until f returns false. Returns false if f did.
+    template <class F>
+    __unsafe static bool each(bool with_pending, [[clang::noescape]] const F& f) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        for (atransport* t : l.live) {
+            if (!f(t)) return false;
+        }
+        if (with_pending) {
+            for (atransport* t : l.pending) {
+                if (!f(t)) return false;
+            }
+        }
+        return true;
+    }
+
+    // each(), with a state object f may change: f(state, t).
+    template <class S, class F>
+    __unsafe static void each_with(bool with_pending, S& state, [[clang::noescape]] const F& f) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        for (atransport* t : l.live) {
+            if (!f(state, t)) return;
+        }
+        if (with_pending) {
+            for (atransport* t : l.pending) {
+                if (!f(state, t)) return;
+            }
+        }
+    }
+
+    __unsafe static atransport* find_name(std::string name) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        for (atransport* t : l.live) {
+            if (t->name == name) return t;
+        }
+        return nullptr;
+    }
+
+    __unsafe static atransport* find_id(TransportId id) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        for (atransport* t : l.live) {
+            if (t->id == id) return t;
+        }
+        return nullptr;
+    }
+
+    __unsafe static bool contains(atransport* t) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        return std::find(l.live.begin(), l.live.end(), t) != l.live.end();
+    }
+
+    __unsafe static void add_pending(atransport* t) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        l.pending.push_front(t);
+    }
+
+    // Moves t from the pending list to the live one, if it is pending.
+    __unsafe static void promote(atransport* t) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        auto it = std::find(l.pending.begin(), l.pending.end(), t);
+        if (it != l.pending.end()) {
+            l.pending.remove(t);
+            l.live.push_front(t);
+        }
+    }
+
+    __unsafe static void remove(atransport* t) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        l.live.remove(t);
+        l.pending.remove(t);
+    }
+
+    // Adds t to the pending list unless a transport of the same name is pending or registered.
+    // On a clash, returns the name of the list that has it and frees t.
+    __unsafe static std::optional<std::string> add_pending_unless_named(atransport* t) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        for (const auto* list : {&l.pending, &l.live}) {
+            for (atransport* other : *list) {
+                if (other->name == t->name) {
+                    delete t;
+                    return std::string(list == &l.pending ? "pending" : "transport");
+                }
+            }
+        }
+        l.pending.push_front(t);
+        return std::nullopt;
+    }
+
+#if ADB_HOST
+    // Calls f(t) on the registered transports, in each_sorted order.
+    template <class F>
+    __unsafe static void each_sorted([[clang::noescape]] const F& f) {
+        int unused = 0;
+        each_sorted(unused, [&f](int&, const atransport* t) { f(t); });
+    }
+
+    // Calls f(state, t) on the registered transports, sorted by type and then name (stable, as
+    // std::list::sort was), with the lock held.
+    template <class S, class F>
+    __unsafe static void each_sorted(S& state, [[clang::noescape]] const F& f) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        std::vector<const atransport*> v(l.live.begin(), l.live.end());
+        std::stable_sort(v.begin(), v.end(), [](const atransport* x, const atransport* y) {
+            if (x->type != y->type) {
+                return x->type < y->type;
+            }
+            return x->name < y->name;
+        });
+        for (const atransport* t : v) f(state, t);
+    }
+
+    __unsafe static void remove_noperm_usb(usb_handle* usb) {
+        Lists& l = lists();
+        std::lock_guard<std::recursive_mutex> lock(l.lock);
+        l.live.remove_if([usb](atransport* t) {
+            return t->GetUsbHandle() == usb && t->GetConnectionState() == kCsNoPerm;
+        });
+    }
+#endif
+
+  private:
+    struct Lists {
+        std::recursive_mutex lock;
+        // When a tranport is created, it is not started yet (and in the case of the host side,
+        // it has not yet sent CNXN). These transports are staged in the pending list.
+        std::list<atransport*> pending;
+        std::list<atransport*> live;
+    };
+
+    // Leaked on purpose, like the globals it replaces, so exit() never runs a destructor.
+    __unsafe static Lists& lists() {
+        static Lists& l = *new Lists();
+        return l;
+    }
+};
 
 const char* const kFeatureShell2 = "shell_v2";
 const char* const kFeatureCmd = "cmd";
@@ -111,41 +353,60 @@ namespace {
 #if ADB_HOST
 
 // Tracks and handles atransport*s that are attempting reconnection.
-class ReconnectHandler {
+// Trusted: it runs a std::thread (not on the checked list) over a queue of non-owning
+// atransport*. Queued transports stay alive because only Run() and Stop() take them off the queue
+// and only then post remove_transport. See PORT.md (transport.cpp findings) for its races.
+class __unsafe ReconnectHandler {
   public:
     ReconnectHandler() = default;
     ~ReconnectHandler() = default;
 
     // Starts the ReconnectHandler thread.
-    void Start();
+    __unsafe void Start();
 
     // Requests the ReconnectHandler thread to stop.
-    void Stop();
+    __unsafe void Stop();
 
     // Adds the atransport* to the queue of reconnect attempts.
-    void TrackTransport(atransport* transport);
+    __unsafe void TrackTransport(atransport* transport);
 
     // Wake up the ReconnectHandler thread to have it check for kicked transports.
-    void CheckForKicked();
+    __unsafe void CheckForKicked();
+
+    // The one handler; leaked on purpose, like the global it replaces, so exit() never runs its
+    // destructor.
+    __unsafe static ReconnectHandler& Get();
 
   private:
     // The main thread loop.
-    void Run();
+    __unsafe void Run();
 
     // Tracks a reconnection attempt.
     struct ReconnectAttempt {
         atransport* transport;
         std::chrono::steady_clock::time_point reconnect_time;
-        size_t attempts_left;
-
-        bool operator<(const ReconnectAttempt& rhs) const {
-            if (reconnect_time == rhs.reconnect_time) {
-                return reinterpret_cast<uintptr_t>(transport) <
-                       reinterpret_cast<uintptr_t>(rhs.transport);
-            }
-            return reconnect_time < rhs.reconnect_time;
-        }
+        size_t attempts_left = 0;
     };
+    // The queue order: due time, then the transport's address, as the original set compared.
+    // A key of its own because a comparison taking an attempt (which holds a raw pointer) is
+    // refused even when trusted.
+    struct QueueKey {
+        std::chrono::steady_clock::time_point reconnect_time;
+        uintptr_t transport = 0;
+        auto operator<=>(const QueueKey&) const = default;
+    };
+    __unsafe void Enqueue(ReconnectAttempt attempt) REQUIRES(reconnect_mutex_) {
+        reconnect_queue_.emplace(
+                QueueKey{attempt.reconnect_time, reinterpret_cast<uintptr_t>(attempt.transport)},
+                attempt);
+    }
+
+    enum class Wake { Stop, Again, Due };
+    struct Wakeup {
+        Wake wake = Wake::Again;
+        ReconnectAttempt attempt;
+    };
+    __unsafe Wakeup WaitForAttempt();
 
     // Only retry for up to one minute.
     static constexpr const std::chrono::seconds kDefaultTimeout = 3s;
@@ -156,17 +417,17 @@ class ReconnectHandler {
     bool running_ GUARDED_BY(reconnect_mutex_) = true;
     std::thread handler_thread_;
     std::condition_variable reconnect_cv_;
-    std::set<ReconnectAttempt> reconnect_queue_ GUARDED_BY(reconnect_mutex_);
+    std::map<QueueKey, ReconnectAttempt> reconnect_queue_ GUARDED_BY(reconnect_mutex_);
 
     DISALLOW_COPY_AND_ASSIGN(ReconnectHandler);
 };
 
-void ReconnectHandler::Start() {
+__unsafe void ReconnectHandler::Start() {
     CHECK_LOOPER_THREAD();
     handler_thread_ = std::thread(&ReconnectHandler::Run, this);
 }
 
-void ReconnectHandler::Stop() {
+__unsafe void ReconnectHandler::Stop() {
     CHECK_LOOPER_THREAD();
     {
         std::lock_guard<std::mutex> lock(reconnect_mutex_);
@@ -178,74 +439,76 @@ void ReconnectHandler::Stop() {
     // Drain the queue to free all resources.
     std::lock_guard<std::mutex> lock(reconnect_mutex_);
     while (!reconnect_queue_.empty()) {
-        ReconnectAttempt attempt = *reconnect_queue_.begin();
+        ReconnectAttempt attempt = reconnect_queue_.begin()->second;
         reconnect_queue_.erase(reconnect_queue_.begin());
         remove_transport(attempt.transport);
     }
 }
 
-void ReconnectHandler::TrackTransport(atransport* transport) {
+__unsafe void ReconnectHandler::TrackTransport(atransport* transport) {
     CHECK_LOOPER_THREAD();
     {
         std::lock_guard<std::mutex> lock(reconnect_mutex_);
         if (!running_) return;
         // Arbitrary sleep to give adbd time to get ready, if we disconnected because it exited.
         auto reconnect_time = std::chrono::steady_clock::now() + 250ms;
-        reconnect_queue_.emplace(
-                ReconnectAttempt{transport, reconnect_time, ReconnectHandler::kMaxAttempts});
+        Enqueue(ReconnectAttempt{transport, reconnect_time, ReconnectHandler::kMaxAttempts});
     }
     reconnect_cv_.notify_one();
 }
 
-void ReconnectHandler::CheckForKicked() {
+__unsafe void ReconnectHandler::CheckForKicked() {
     reconnect_cv_.notify_one();
 }
 
-void ReconnectHandler::Run() {
-    while (true) {
-        ReconnectAttempt attempt;
-        {
-            std::unique_lock<std::mutex> lock(reconnect_mutex_);
-            ScopedLockAssertion assume_lock(reconnect_mutex_);
+// One wait of Run(), split out so the condition variable wait starts a locked method.
+__unsafe ReconnectHandler::Wakeup ReconnectHandler::WaitForAttempt() {
+    // FIXME: libstdc++ (used on Windows) implements condition_variable with
+    //        system_clock as its clock, so we're probably hosed if the clock changes,
+    //        even if we use steady_clock throughout. This problem goes away once we
+    //        switch to libc++.
+    std::unique_lock<std::mutex> lock(reconnect_mutex_);
+    // The first queued attempt's due time, or an hour from now when none is: the original waited
+    // with no timeout then; waking hourly to find nothing is harmless.
+    auto deadline = reconnect_queue_.empty() ? std::chrono::steady_clock::now() + 1h
+                                             : reconnect_queue_.begin()->first.reconnect_time;
+    reconnect_cv_.wait_until(lock, deadline);
 
-            if (!reconnect_queue_.empty()) {
-                // FIXME: libstdc++ (used on Windows) implements condition_variable with
-                //        system_clock as its clock, so we're probably hosed if the clock changes,
-                //        even if we use steady_clock throughout. This problem goes away once we
-                //        switch to libc++.
-                reconnect_cv_.wait_until(lock, reconnect_queue_.begin()->reconnect_time);
-            } else {
-                reconnect_cv_.wait(lock);
-            }
+    if (!running_) return {Wake::Stop, {}};
 
-            if (!running_) return;
-
-            // Scan the whole list for kicked transports, so that we immediately handle an explicit
-            // disconnect request.
-            for (auto it = reconnect_queue_.begin(); it != reconnect_queue_.end();) {
-                if (it->transport->kicked()) {
-                    DLOG(TRANSPORT) << android::base::StringPrintf(
-                            "transport %s was kicked. giving up on it.",
-                            it->transport->name.c_str());
-                    remove_transport(it->transport);
-                    it = reconnect_queue_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-
-            if (reconnect_queue_.empty()) continue;
-
-            // Go back to sleep if we either woke up spuriously, or we were woken up to remove
-            // a kicked transport, and the first transport isn't ready for reconnection yet.
-            auto now = std::chrono::steady_clock::now();
-            if (reconnect_queue_.begin()->reconnect_time > now) {
-                continue;
-            }
-
-            attempt = *reconnect_queue_.begin();
-            reconnect_queue_.erase(reconnect_queue_.begin());
+    // Scan the whole list for kicked transports, so that we immediately handle an explicit
+    // disconnect request.
+    for (auto it = reconnect_queue_.begin(); it != reconnect_queue_.end();) {
+        if (it->second.transport->kicked()) {
+            DLOG(TRANSPORT) << android::base::StringPrintf(
+                    "transport %s was kicked. giving up on it.", it->second.transport->name.c_str());
+            remove_transport(it->second.transport);
+            it = reconnect_queue_.erase(it);
+        } else {
+            ++it;
         }
+    }
+
+    if (reconnect_queue_.empty()) return {Wake::Again, {}};
+
+    // Go back to sleep if we either woke up spuriously, or we were woken up to remove
+    // a kicked transport, and the first transport isn't ready for reconnection yet.
+    auto now = std::chrono::steady_clock::now();
+    if (reconnect_queue_.begin()->first.reconnect_time > now) {
+        return {Wake::Again, {}};
+    }
+
+    Wakeup due{Wake::Due, reconnect_queue_.begin()->second};
+    reconnect_queue_.erase(reconnect_queue_.begin());
+    return due;
+}
+
+__unsafe void ReconnectHandler::Run() {
+    while (true) {
+        Wakeup wakeup = WaitForAttempt();
+        if (wakeup.wake == Wake::Stop) return;
+        if (wakeup.wake == Wake::Again) continue;
+        ReconnectAttempt attempt = wakeup.attempt;
         DLOG(TRANSPORT) << android::base::StringPrintf("attempting to reconnect %s",
                                                        attempt.transport->name.c_str());
 
@@ -262,7 +525,7 @@ void ReconnectHandler::Run() {
                 }
 
                 std::lock_guard<std::mutex> lock(reconnect_mutex_);
-                reconnect_queue_.emplace(ReconnectAttempt{
+                Enqueue(ReconnectAttempt{
                         attempt.transport,
                         std::chrono::steady_clock::now() + ReconnectHandler::kDefaultTimeout,
                         attempt.attempts_left - 1});
@@ -284,13 +547,17 @@ void ReconnectHandler::Run() {
     }
 }
 
-static auto& reconnect_handler = *new ReconnectHandler();
+__unsafe ReconnectHandler& ReconnectHandler::Get() {
+    static ReconnectHandler& h = *new ReconnectHandler();
+    return h;
+}
 
 #endif
 
 }  // namespace
 
-TransportId NextTransportId() {
+// A process-wide counter: the checker has no non-thread_local mutable static.
+__unsafe TransportId NextTransportId() {
     static std::atomic<TransportId> next(1);
     return next++;
 }
@@ -300,19 +567,20 @@ void Connection::Reset() {
     Stop();
 }
 
-std::string Connection::Serial() const {
+// Trusted: reads the owner back pointer, the raw storage of an owner class.
+__unsafe std::string Connection::Serial() const {
     return transport_ ? transport_->serial_name() : "<unknown>";
 }
 
 BlockingConnectionAdapter::BlockingConnectionAdapter(std::unique_ptr<BlockingConnection> connection)
     : underlying_(std::move(connection)) {}
 
-BlockingConnectionAdapter::~BlockingConnectionAdapter() {
+__unsafe BlockingConnectionAdapter::~BlockingConnectionAdapter() {
     DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): destructing";
     Stop();
 }
 
-bool BlockingConnectionAdapter::Start() {
+__unsafe bool BlockingConnectionAdapter::Start() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (started_) {
         LOG(FATAL) << "BlockingConnectionAdapter(" << Serial() << "): started multiple times";
@@ -323,19 +591,10 @@ bool BlockingConnectionAdapter::Start() {
     write_thread_ = std::thread([this]() {
         DLOG(ADB) << Serial() << ": write thread spawning";
         while (true) {
-            std::unique_lock<std::mutex> lock(mutex_);
-            ScopedLockAssertion assume_locked(mutex_);
-            cv_.wait(lock, [this]() REQUIRES(mutex_) {
-                return this->stopped_ || !this->write_queue_.empty();
-            });
-
-            if (this->stopped_) {
+            std::unique_ptr<apacket> packet = NextWrite();
+            if (!packet) {
                 return;
             }
-
-            std::unique_ptr<apacket> packet = std::move(this->write_queue_.front());
-            this->write_queue_.pop_front();
-            lock.unlock();
 
             if (!this->underlying_->Write(packet.get())) {
                 break;
@@ -348,7 +607,21 @@ bool BlockingConnectionAdapter::Start() {
     return true;
 }
 
-void BlockingConnectionAdapter::StartReadThread() {
+// Waits for a packet to write; null once stopped.
+__unsafe std::unique_ptr<apacket> BlockingConnectionAdapter::NextWrite() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopped_ && write_queue_.empty()) cv_.wait(lock);
+
+    if (stopped_) {
+        return nullptr;
+    }
+
+    std::unique_ptr<apacket> packet = std::move(write_queue_.front());
+    write_queue_.pop_front();
+    return packet;
+}
+
+__unsafe void BlockingConnectionAdapter::StartReadThread() {
     read_thread_ = std::thread([this]() {
         DLOG(ADB) << Serial() << ": read thread spawning";
         while (true) {
@@ -377,13 +650,13 @@ void BlockingConnectionAdapter::StartReadThread() {
     });
 }
 
-bool BlockingConnectionAdapter::DoTlsHandshake(RSA* key, std::string* auth_key) {
+__unsafe bool BlockingConnectionAdapter::DoTlsHandshake(RSA* key, std::string* auth_key) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (read_thread_.joinable()) {
         read_thread_.join();
     }
-    // A Stop() that ran between the STLS packet and this lock has already joined the threads;
-    // a read thread started now would never be joined, and ~std::thread on it aborts.
+    // A Stop() that ran between the STLS packet and this lock has already taken and joined the
+    // threads; a read thread started now would never be joined, and ~std::thread on it aborts.
     if (stopped_) {
         return false;
     }
@@ -392,7 +665,7 @@ bool BlockingConnectionAdapter::DoTlsHandshake(RSA* key, std::string* auth_key) 
     return success;
 }
 
-void BlockingConnectionAdapter::Reset() {
+__unsafe void BlockingConnectionAdapter::Reset() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_) {
@@ -411,7 +684,7 @@ void BlockingConnectionAdapter::Reset() {
     Stop();
 }
 
-void BlockingConnectionAdapter::Stop() {
+__unsafe void BlockingConnectionAdapter::Stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_) {
@@ -449,7 +722,7 @@ void BlockingConnectionAdapter::Stop() {
     std::call_once(this->error_flag_, [this]() { transport_->HandleError("requested stop"); });
 }
 
-bool BlockingConnectionAdapter::Write(std::unique_ptr<apacket> packet) {
+__unsafe bool BlockingConnectionAdapter::Write(std::unique_ptr<apacket> packet) {
     {
         std::lock_guard<std::mutex> lock(this->mutex_);
         write_queue_.emplace_back(std::move(packet));
@@ -463,32 +736,46 @@ FdConnection::FdConnection(unique_fd fd) : fd_(std::move(fd)) {}
 
 FdConnection::~FdConnection() {}
 
-bool FdConnection::DispatchRead(void* buf, size_t len) {
+__unsafe bool FdConnection::DispatchRead(std::span<char> buf) {
     if (tls_ != nullptr) {
         // The TlsConnection doesn't allow 0 byte reads
-        if (len == 0) {
+        if (buf.empty()) {
             return true;
         }
-        return tls_->ReadFully(buf, len);
+        return tls_->ReadFully(buf.data(), buf.size());
     }
 
-    return ReadFdExactly(fd_.get(), buf, len);
+    return ReadFdExactly(fd_.get(), buf.data(), buf.size());
 }
 
-bool FdConnection::DispatchWrite(void* buf, size_t len) {
+__unsafe bool FdConnection::DispatchWrite(std::span<const char> buf) {
     if (tls_ != nullptr) {
         // The TlsConnection doesn't allow 0 byte writes
-        if (len == 0) {
+        if (buf.empty()) {
             return true;
         }
-        return tls_->WriteFully(std::string_view(reinterpret_cast<const char*>(buf), len));
+        return tls_->WriteFully(std::string_view(buf.data(), buf.size()));
     }
 
-    return WriteFdExactly(fd_.get(), buf, len);
+    return WriteFdExactly(fd_.get(), buf.data(), buf.size());
+}
+
+// The wire header is the in-memory amessage, read and written as its bytes.
+__unsafe static std::span<char> message_bytes(amessage& msg [[clang::lifetimebound]]) {
+    return {reinterpret_cast<char*>(&msg), sizeof(msg)};
+}
+
+// The first len bytes of a payload. Write sends msg.data_length bytes, not payload.size(); every
+// sender sets the two equal, which the CHECK states.
+__unsafe static std::span<char> payload_bytes(apacket::payload_type& payload
+                                              [[clang::lifetimebound]],
+                                              size_t len) {
+    CHECK_LE(len, payload.size());
+    return {payload.data(), len};
 }
 
 bool FdConnection::Read(apacket* packet) {
-    if (!DispatchRead(&packet->msg, sizeof(amessage))) {
+    if (!DispatchRead(message_bytes(packet->msg))) {
         DLOG(TRANSPORT) << "remote local: read terminated (message)";
         return false;
     }
@@ -501,7 +788,7 @@ bool FdConnection::Read(apacket* packet) {
 
     packet->payload.resize(packet->msg.data_length);
 
-    if (!DispatchRead(&packet->payload[0], packet->payload.size())) {
+    if (!DispatchRead(payload_bytes(packet->payload, packet->payload.size()))) {
         DLOG(TRANSPORT) << "remote local: terminated (data)";
         return false;
     }
@@ -510,13 +797,13 @@ bool FdConnection::Read(apacket* packet) {
 }
 
 bool FdConnection::Write(apacket* packet) {
-    if (!DispatchWrite(&packet->msg, sizeof(packet->msg))) {
+    if (!DispatchWrite(message_bytes(packet->msg))) {
         DLOG(TRANSPORT) << "remote local: write terminated";
         return false;
     }
 
     if (packet->msg.data_length) {
-        if (!DispatchWrite(&packet->payload[0], packet->msg.data_length)) {
+        if (!DispatchWrite(payload_bytes(packet->payload, packet->msg.data_length))) {
             DLOG(TRANSPORT) << "remote local: write terminated";
             return false;
         }
@@ -526,7 +813,7 @@ bool FdConnection::Write(apacket* packet) {
 }
 
 #if ADB_HOST
-bool FdConnection::DoTlsHandshake(RSA* key, std::string*) {
+__unsafe bool FdConnection::DoTlsHandshake(RSA* key, std::string*) {
     // DoTlsHandshake can be a long operation, and should not block the fdevent thread.
     CHECK_NOT_LOOPER_THREAD();
 
@@ -542,6 +829,8 @@ bool FdConnection::DoTlsHandshake(RSA* key, std::string*) {
     int osh = cast_handle_to_int(adb_get_os_handle(fd_));
     tls_ = TlsConnection::Create(TlsConnection::Role::Client, x509_str, evp_str, osh);
     CHECK(tls_);
+    // Unreachable after the CHECK; the checker does not read CHECK as a null test.
+    if (!tls_) return false;
 
     // TLS 1.3 gives the client no message if the server rejected the
     // certificate. This will enable a check in the tls connection to check
@@ -582,7 +871,7 @@ bool FdConnection::DoTlsHandshake(RSA* key, std::string*) {
     return false;
 }
 #else
-bool FdConnection::DoTlsHandshake(RSA* key, std::string* auth_key) {
+__unsafe bool FdConnection::DoTlsHandshake(RSA* key, std::string* auth_key) {
     // DoTlsHandshake can be a long operation, and should not block the fdevent thread.
     CHECK_NOT_LOOPER_THREAD();
 
@@ -640,10 +929,14 @@ void FdConnection::Close() {
     fd_.reset();
 }
 
+// The command word as its four ASCII bytes, for packet logs.
+__unsafe static std::string command_chars(const uint32_t& command) {
+    const char* c = reinterpret_cast<const char*>(&command);
+    return std::string(c, 4);
+}
+
 void send_packet(apacket* p, atransport* t) {
-    DLOG(PACKETS) << fmt::format("packet --> {}{}{}{}", ((char*)(&(p->msg.command)))[0],
-                                 ((char*)(&(p->msg.command)))[1], ((char*)(&(p->msg.command)))[2],
-                                 ((char*)(&(p->msg.command)))[3]);
+    DLOG(PACKETS) << "packet --> " << command_chars(p->msg.command);
 
     p->msg.magic = p->msg.command ^ 0xffffffff;
     // compute a checksum for connection/auth packets for compatibility reasons
@@ -667,22 +960,33 @@ void send_packet(apacket* p, atransport* t) {
 }
 
 void kick_transport(atransport* t, bool reset) {
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
     // As kick_transport() can be called from threads without guarantee that t is valid,
-    // check if the transport is in transport_list first.
+    // check if the transport is in transport_list first. The lock is held across the Kick so
+    // fdevent_unregister_transport cannot take t off the list and free it meanwhile.
     //
     // TODO(jmgao): WTF? Is this actually true?
-    if (std::find(transport_list.begin(), transport_list.end(), t) != transport_list.end()) {
-        if (reset) {
-            t->Reset();
-        } else {
-            t->Kick();
+    TransportRegistry::locked(t, [reset](atransport* t) {
+        if (TransportRegistry::contains(t)) {
+            if (reset) {
+                t->Reset();
+            } else {
+                t->Kick();
+            }
         }
-    }
+    });
 
 #if ADB_HOST
-    reconnect_handler.CheckForKicked();
+    ReconnectHandler::Get().CheckForKicked();
 #endif
+}
+
+// fdevent_run_on_looper takes a std::function, which the checker refuses to hold a raw
+// atransport*. The transports passed here are freed only on the looper, by
+// fdevent_unregister_transport, which is itself posted behind them.
+__unsafe static void run_on_looper(void (*fn)(atransport*), atransport* t) {
+    // Carried as an integer: the std::function rule is enforced even in __unsafe code.
+    uintptr_t addr = reinterpret_cast<uintptr_t>(t);
+    fdevent_run_on_looper([fn, addr]() { fn(reinterpret_cast<atransport*>(addr)); });
 }
 
 #if ADB_HOST
@@ -692,42 +996,99 @@ void kick_transport(atransport* t, bool reset) {
  * number of client connections that want it through a single
  * live TCP connection
  */
-struct device_tracker {
-    asocket socket;
-    bool update_needed = false;
-    TrackerOutputType output_type = SHORT_TEXT;
-    device_tracker* next = nullptr;
+static void device_tracker_close(asocket* socket);
+static int device_tracker_enqueue(asocket* socket, apacket::payload_type);
+static void device_tracker_ready(asocket* socket);
+
+// A device_tracker embeds its asocket first, is reached back from that asocket*, frees itself
+// in close(), and sits on an intrusive list: the casts, the list and new/delete live here.
+// All of it runs on the main thread (the socket layer and update_transports are looper-only).
+class __unsafe DeviceTrackers {
+    struct device_tracker {
+        asocket socket;
+        bool update_needed = false;
+        TrackerOutputType output_type = SHORT_TEXT;
+        device_tracker* next = nullptr;
+    };
+
+  public:
+    __unsafe static asocket* make(TrackerOutputType output_type) {
+        device_tracker* tracker = new device_tracker();
+        tracker->socket.enqueue = device_tracker_enqueue;
+        tracker->socket.ready = device_tracker_ready;
+        tracker->socket.close = device_tracker_close;
+        tracker->update_needed = true;
+        tracker->output_type = output_type;
+
+        tracker->next = lists().head;
+        lists().head = tracker;
+        return &tracker->socket;
+    }
+
+    __unsafe static void remove_and_free(asocket* socket) {
+        device_tracker* tracker = from(socket);
+        device_tracker** pnode = &lists().head;
+        while (*pnode) {
+            if (*pnode == tracker) {
+                *pnode = tracker->next;
+                break;
+            }
+            pnode = &(*pnode)->next;
+        }
+        delete tracker;
+    }
+
+    __unsafe static bool take_update_needed(asocket* socket) {
+        return std::exchange(from(socket)->update_needed, false);
+    }
+
+    __unsafe static TrackerOutputType output_type(asocket* socket) {
+        return from(socket)->output_type;
+    }
+
+    // Calls f on each tracker's socket. f may free that tracker (and only that one), so the
+    // next one is read first.
+    template <class F>
+    __unsafe static void each([[clang::noescape]] F&& f) {
+        device_tracker* tracker = lists().head;
+        while (tracker != nullptr) {
+            device_tracker* next = tracker->next;
+            f(&tracker->socket);
+            tracker = next;
+        }
+    }
+
+    // Closes the peer of a closing tracker, as the peer would otherwise point at freed memory.
+    __unsafe static void close_peer(asocket* socket) {
+        asocket* peer = socket->peer;
+        if (peer) {
+            peer->peer = nullptr;
+            peer->close(peer);
+        }
+    }
+
+    __unsafe static int enqueue_to_peer(asocket* socket, apacket::payload_type data) {
+        asocket* peer = socket->peer;
+        return peer->enqueue(peer, std::move(data));
+    }
+
+  private:
+    __unsafe static device_tracker* from(asocket* socket) {
+        return reinterpret_cast<device_tracker*>(socket);
+    }
+    struct Lists {
+        device_tracker* head = nullptr;
+    };
+    __unsafe static Lists& lists() {
+        static Lists l;
+        return l;
+    }
 };
 
-/* linked list of all device trackers */
-static device_tracker* device_tracker_list;
-
-static void device_tracker_remove(device_tracker* tracker) {
-    device_tracker** pnode = &device_tracker_list;
-    device_tracker* node = *pnode;
-
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    while (node) {
-        if (node == tracker) {
-            *pnode = node->next;
-            break;
-        }
-        pnode = &node->next;
-        node = *pnode;
-    }
-}
-
 static void device_tracker_close(asocket* socket) {
-    device_tracker* tracker = (device_tracker*)socket;
-    asocket* peer = socket->peer;
-
-    DLOG(TRANSPORT) << android::base::StringPrintf("device tracker %p removed", tracker);
-    if (peer) {
-        peer->peer = nullptr;
-        peer->close(peer);
-    }
-    device_tracker_remove(tracker);
-    delete tracker;
+    DLOG(TRANSPORT) << "device tracker removed";
+    DeviceTrackers::close_peer(socket);
+    DeviceTrackers::remove_and_free(socket);
 }
 
 static int device_tracker_enqueue(asocket* socket, apacket::payload_type) {
@@ -736,61 +1097,44 @@ static int device_tracker_enqueue(asocket* socket, apacket::payload_type) {
     return -1;
 }
 
-static int device_tracker_send(device_tracker* tracker, const std::string& string) {
-    asocket* peer = tracker->socket.peer;
+// The 4-hex-digit length prefix as snprintf("%04x") into a 5-byte buffer wrote it: a length
+// past 0xffff keeps only its first four digits.
+static std::string length_prefix(size_t n) {
+    const std::string_view digits = "0123456789abcdef";
+    std::string hex;
+    do {
+        hex.insert(0, 1, digits[n % 16]);
+        n /= 16;
+    } while (n != 0);
+    while (hex.size() < 4) hex.insert(0, 1, '0');
+    return hex.substr(0, 4);
+}
 
-    apacket::payload_type data;
-    data.resize(4 + string.size());
-    char buf[5];
-    snprintf(buf, sizeof(buf), "%04x", static_cast<int>(string.size()));
-    memcpy(&data[0], buf, 4);
-    memcpy(&data[4], string.data(), string.size());
-    return peer->enqueue(peer, std::move(data));
+static int device_tracker_send(asocket* socket, const std::string& string) {
+    std::string prefix = length_prefix(string.size());
+    apacket::payload_type data(4 + string.size());
+    for (size_t i = 0; i < 4; ++i) data[i] = prefix[i];
+    for (size_t i = 0; i < string.size(); ++i) data[4 + i] = string[i];
+    return DeviceTrackers::enqueue_to_peer(socket, std::move(data));
 }
 
 static void device_tracker_ready(asocket* socket) {
-    device_tracker* tracker = reinterpret_cast<device_tracker*>(socket);
-
     // We want to send the device list when the tracker connects
     // for the first time, even if no update occurred.
-    if (tracker->update_needed) {
-        tracker->update_needed = false;
-        device_tracker_send(tracker, list_transports(tracker->output_type));
+    if (DeviceTrackers::take_update_needed(socket)) {
+        device_tracker_send(socket, list_transports(DeviceTrackers::output_type(socket)));
     }
 }
 
 asocket* create_device_tracker(TrackerOutputType output_type) {
-    device_tracker* tracker = new device_tracker();
-    if (tracker == nullptr) LOG(FATAL) << "cannot allocate device tracker";
-
-    DLOG(TRANSPORT) << android::base::StringPrintf("device tracker %p created", tracker);
-
-    tracker->socket.enqueue = device_tracker_enqueue;
-    tracker->socket.ready = device_tracker_ready;
-    tracker->socket.close = device_tracker_close;
-    tracker->update_needed = true;
-    tracker->output_type = output_type;
-
-    tracker->next = device_tracker_list;
-    device_tracker_list = tracker;
-
-    return &tracker->socket;
+    DLOG(TRANSPORT) << "device tracker created";
+    return DeviceTrackers::make(output_type);
 }
 
 // Check if all of the USB transports are connected.
 bool iterate_transports(std::function<bool(const atransport*)> fn) {
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    for (const auto& t : transport_list) {
-        if (!fn(t)) {
-            return false;
-        }
-    }
-    for (const auto& t : pending_list) {
-        if (!fn(t)) {
-            return false;
-        }
-    }
-    return true;
+    const auto& f = fn;
+    return TransportRegistry::each(true, [&f](atransport* t) { return f(t); });
 }
 
 // Call this function each time the transport list has changed.
@@ -798,13 +1142,10 @@ void update_transports() {
     update_transport_status();
 
     // Notify `adb track-devices` clients.
-    device_tracker* tracker = device_tracker_list;
-    while (tracker != nullptr) {
-        device_tracker* next = tracker->next;
-        // This may destroy the tracker if the connection is closed.
-        device_tracker_send(tracker, list_transports(tracker->output_type));
-        tracker = next;
-    }
+    // This may destroy the tracker if the connection is closed.
+    DeviceTrackers::each([](asocket* socket) {
+        device_tracker_send(socket, list_transports(DeviceTrackers::output_type(socket)));
+    });
 }
 
 #else
@@ -818,14 +1159,10 @@ void update_transports() {
 static void fdevent_unregister_transport(atransport* t) {
     DLOG(TRANSPORT) << "unregistering transport: " << t->name;
 
-    {
-        std::lock_guard<std::recursive_mutex> lock(transport_lock);
-        transport_list.remove(t);
-        pending_list.remove(t);
-    }
+    TransportRegistry::remove(t);
 
-    t->connection()->SetTransport(nullptr);
-    delete t;
+    ConnectionOf::clear_transport(t);
+    TransportRegistry::free(t);
 
     update_transports();
 }
@@ -846,11 +1183,10 @@ static void fdevent_register_transport(atransport* t) {
 
     /* don't create transport threads for inaccessible devices */
     if (t->GetConnectionState() != kCsNoPerm) {
-        t->connection()->SetTransport(t);
+        ConnectionOf::set_transport_to_self(t);
 
 #if ADB_HOST
-        if (t->type == kTransportUsb &&
-            attached_devices.ShouldStartDetached(*t->connection().get())) {
+        if (t->type == kTransportUsb && ConnectionOf::should_start_detached(t)) {
             DLOG(TRANSPORT) << "Force-detaching transport:" << t->name;
             t->SetConnectionState(kCsDetached);
         }
@@ -858,7 +1194,7 @@ static void fdevent_register_transport(atransport* t) {
         DLOG(TRANSPORT) << "transport:" << t->name << "(" << state << ")";
         if (t->GetConnectionState() != kCsDetached) {
             DLOG(TRANSPORT) << "Starting transport:" << t->name;
-            if (t->connection()->Start()) {
+            if (ConnectionOf::start(t)) {
                 send_connect(t);
             } else {
                 DLOG(TRANSPORT) << "transport:" << t->name << " failed to start.";
@@ -870,248 +1206,286 @@ static void fdevent_register_transport(atransport* t) {
         }
 #else
         DLOG(TRANSPORT) << "Starting transport:" << t->name;
-        t->connection()->Start();
+        ConnectionOf::start(t);
 #endif
     }
 
-    {
-        std::lock_guard<std::recursive_mutex> lock(transport_lock);
-        auto it = std::find(pending_list.begin(), pending_list.end(), t);
-        if (it != pending_list.end()) {
-            pending_list.remove(t);
-            transport_list.push_front(t);
-        }
-    }
+    TransportRegistry::promote(t);
 
     update_transports();
 }
 
 #if ADB_HOST
 void init_reconnect_handler() {
-    reconnect_handler.Start();
+    ReconnectHandler::Get().Start();
 }
 #endif
 
 void kick_all_transports() {
 #if ADB_HOST
-    reconnect_handler.Stop();
+    ReconnectHandler::Get().Stop();
 #endif
     // To avoid only writing part of a packet to a transport after exit, kick all transports.
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    for (auto t : transport_list) {
+    TransportRegistry::each(false, [](atransport* t) {
         t->Kick();
-    }
+        return true;
+    });
 }
 
 void kick_all_tcp_tls_transports() {
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    for (auto t : transport_list) {
+    TransportRegistry::each(false, [](atransport* t) {
         if (t->IsTcpDevice() && t->use_tls) {
             t->Kick();
         }
-    }
+        return true;
+    });
 }
 
 #if !ADB_HOST
 void kick_all_transports_by_auth_key(std::string_view auth_key) {
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    for (auto t : transport_list) {
+    TransportRegistry::each(false, [auth_key](atransport* t) {
         if (auth_key == t->auth_key) {
             t->Kick();
         }
-    }
+        return true;
+    });
 }
 #endif
 
 void register_transport(atransport* transport) {
-    fdevent_run_on_looper([=]() { fdevent_register_transport(transport); });
+    run_on_looper(fdevent_register_transport, transport);
 }
 
 static void remove_transport(atransport* transport) {
-    fdevent_run_on_looper([=]() { fdevent_unregister_transport(transport); });
+    run_on_looper(fdevent_unregister_transport, transport);
 }
 
 static void transport_destroy(atransport* t) {
     CHECK_LOOPER_THREAD();
     CHECK(t != nullptr);
 
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    DLOG(TRANSPORT) << "destroying transport " << t->serial_name();
-    t->connection()->Stop();
+    TransportRegistry::locked(t, [](atransport* t) {
+        DLOG(TRANSPORT) << "destroying transport " << t->serial_name();
+        ConnectionOf::stop(t);
 #if ADB_HOST
-    if (t->IsTcpDevice() && !t->kicked()) {
-        DLOG(TRANSPORT) << android::base::StringPrintf(
-                "transport: %s destroy (attempting reconnection)", t->name.c_str());
+        if (t->IsTcpDevice() && !t->kicked()) {
+            DLOG(TRANSPORT) << "transport: " << t->name << " destroy (attempting reconnection)";
 
-        // We need to clear the transport's keys, so that on the next connection, it tries
-        // again from the beginning.
-        t->ResetKeys();
-        reconnect_handler.TrackTransport(t);
-        return;
-    }
+            // We need to clear the transport's keys, so that on the next connection, it tries
+            // again from the beginning.
+            t->ResetKeys();
+            ReconnectHandler::Get().TrackTransport(t);
+            return;
+        }
 #endif
 
-    DLOG(TRANSPORT) << android::base::StringPrintf("transport: %s destroy (kicking and closing)",
-                                                   t->name.c_str());
-    remove_transport(t);
+        DLOG(TRANSPORT) << "transport: " << t->name << " destroy (kicking and closing)";
+        remove_transport(t);
+    });
 }
 
 #if ADB_HOST
-static int qual_match(const std::string& to_test, const char* prefix, const std::string& qual,
-                      bool sanitize_qual) {
+// True if to_test is prefix followed by qual (with non-alphanumerics as '_' if sanitize_qual).
+// The original walked to_test.c_str() in step with qual, so a qual with an embedded NUL (the
+// device's banner is not checked for one) matched the terminator and read past it.
+static bool qual_match(std::string_view to_test, std::string_view prefix, const std::string& qual,
+                       bool sanitize_qual) {
     if (to_test.empty()) /* Return true if both the qual and to_test are empty strings. */
         return qual.empty();
 
-    if (qual.empty()) return 0;
+    if (qual.empty()) return false;
 
-    const char* ptr = to_test.c_str();
-    if (prefix) {
-        while (*prefix) {
-            if (*prefix++ != *ptr++) return 0;
-        }
-    }
+    if (!to_test.starts_with(prefix)) return false;
+    to_test.remove_prefix(prefix.size());
+    if (to_test.size() != qual.size()) return false;
 
-    for (char ch : qual) {
+    for (size_t i = 0; i < qual.size(); ++i) {
+        char ch = qual[i];
         if (sanitize_qual && !isalnum(ch)) ch = '_';
-        // Stop at the end of to_test: qual may hold a NUL (parse_banner keeps them), which would
-        // match the terminator and walk past it.
-        if (*ptr == '\0' || ch != *ptr++) return 0;
+        if (ch != to_test[i]) return false;
     }
-
-    /* Everything matched so far.  Return true if *ptr is a NUL. */
-    return !*ptr;
+    return true;
 }
 
-// Contains either a device serial string or a USB device address like "usb:2-6"
-const char* __transport_server_one_device = nullptr;
+// Contains either a device serial string or a USB device address like "usb:2-6". Set once by
+// main() before any thread starts, then read from the USB threads.
+struct __unsafe OneDevice {
+    struct State {
+        const char* device = nullptr;
+    };
+    __unsafe static State& state() {
+        static State s;
+        return s;
+    }
+    __unsafe static std::optional<std::string> get() {
+        if (!state().device) return std::nullopt;
+        return std::string(state().device);
+    }
+};
 
-void transport_set_one_device(const char* adb_one_device) {
-    __transport_server_one_device = adb_one_device;
+__unsafe void transport_set_one_device(const char* adb_one_device) {
+    OneDevice::state().device = adb_one_device;
 }
 
-const char* transport_get_one_device() {
-    return __transport_server_one_device;
+__unsafe const char* transport_get_one_device() {
+    return OneDevice::state().device;
 }
 
 bool transport_server_owns_device(std::string_view serial) {
-    if (!__transport_server_one_device) {
+    std::optional<std::string> one = OneDevice::get();
+    if (!one) {
         // If the server doesn't own one device, server owns all devices.
         return true;
     }
-    return serial.compare(__transport_server_one_device) == 0;
+    return serial == *one;
 }
 
 bool transport_server_owns_device(std::string_view dev_path, std::string_view serial) {
-    if (!__transport_server_one_device) {
+    std::optional<std::string> one = OneDevice::get();
+    if (!one) {
         // If the server doesn't own one device, server owns all devices.
         return true;
     }
-    return serial.compare(__transport_server_one_device) == 0 ||
-           dev_path.compare(__transport_server_one_device) == 0;
+    return serial == *one || dev_path == *one;
 }
 
-atransport* acquire_one_transport(TransportType type, const char* transport_name,
+namespace {
+// What acquire_one_transport's scan has found so far; held by id, the lambda cannot keep a
+// pointer.
+struct TransportChoice {
+    TransportId id = 0;
+    ConnectionState state = kCsAny;
+    bool ambiguous = false;
+    std::string error;
+};
+}  // namespace
+
+static bool choose_transport(TransportChoice& c, const atransport* t, TransportType type,
+                             const std::optional<std::string>& transport_name,
+                             TransportId transport_id) {
+    if (t->GetConnectionState() == kCsNoPerm) {
+        c.error = UsbNoPermissionsLongHelpText();
+        return true;
+    }
+
+    if (transport_id) {
+        if (t->id == transport_id) {
+            c.id = t->id;
+            c.state = t->GetConnectionState();
+            return false;
+        }
+    } else if (transport_name) {
+        if (t->MatchesTarget(*transport_name)) {
+            if (c.id) {
+                c.error = "more than one device with serial " + *transport_name;
+                c.ambiguous = true;
+                c.id = 0;
+                return false;
+            }
+            c.id = t->id;
+            c.state = t->GetConnectionState();
+        }
+    } else {
+        if (type == kTransportUsb && t->type == kTransportUsb) {
+            if (c.id) {
+                c.error = "more than one USB device";
+                c.ambiguous = true;
+                c.id = 0;
+                return false;
+            }
+            c.id = t->id;
+            c.state = t->GetConnectionState();
+        } else if (type == kTransportLocal && t->type == kTransportLocal) {
+            if (c.id) {
+                c.error = "more than one emulator";
+                c.ambiguous = true;
+                c.id = 0;
+                return false;
+            }
+            c.id = t->id;
+            c.state = t->GetConnectionState();
+        } else if (type == kTransportAny) {
+            if (c.id) {
+                c.error = "more than one device/emulator";
+                c.ambiguous = true;
+                c.id = 0;
+                return false;
+            }
+            c.id = t->id;
+            c.state = t->GetConnectionState();
+        }
+    }
+    return true;
+}
+
+// The C-string arguments of acquire_one_transport, as owned strings.
+__unsafe static std::optional<std::string> opt_string(const char* s) {
+    if (!s) return std::nullopt;
+    return std::string(s);
+}
+__unsafe static void set_flag(bool* flag) {
+    if (flag) *flag = true;
+}
+
+atransport* acquire_one_transport(TransportType type, const char* transport_name_arg,
                                   TransportId transport_id, bool* is_ambiguous,
                                   std::string* error_out, bool accept_any_state,
                                   ConnectionState* state_out) {
-    atransport* result = nullptr;
-
+    const std::optional<std::string> transport_name = opt_string(transport_name_arg);
+    TransportChoice choice;
     if (transport_id != 0) {
-        *error_out = android::base::StringPrintf("no device with transport id '%" PRIu64 "'",
-                                                 transport_id);
+        choice.error = "no device with transport id '" + std::to_string(transport_id) + "'";
     } else if (transport_name) {
-        *error_out = android::base::StringPrintf("device '%s' not found", transport_name);
+        choice.error = "device '" + *transport_name + "' not found";
     } else if (type == kTransportLocal) {
-        *error_out = "no emulators found";
+        choice.error = "no emulators found";
     } else if (type == kTransportAny) {
-        *error_out = "no devices/emulators found";
+        choice.error = "no devices/emulators found";
     } else {
-        *error_out = "no devices found";
+        choice.error = "no devices found";
     }
 
-    std::unique_lock<std::recursive_mutex> lock(transport_lock);
-    for (const auto& t : transport_list) {
-        if (t->GetConnectionState() == kCsNoPerm) {
-            *error_out = UsbNoPermissionsLongHelpText();
-            continue;
-        }
-
-        if (transport_id) {
-            if (t->id == transport_id) {
-                result = t;
-                break;
-            }
-        } else if (transport_name) {
-            if (t->MatchesTarget(transport_name)) {
-                if (result) {
-                    *error_out = "more than one device with serial "s + transport_name;
-                    if (is_ambiguous) *is_ambiguous = true;
-                    result = nullptr;
-                    break;
-                }
-                result = t;
-            }
-        } else {
-            if (type == kTransportUsb && t->type == kTransportUsb) {
-                if (result) {
-                    *error_out = "more than one USB device";
-                    if (is_ambiguous) *is_ambiguous = true;
-                    result = nullptr;
-                    break;
-                }
-                result = t;
-            } else if (type == kTransportLocal && t->type == kTransportLocal) {
-                if (result) {
-                    *error_out = "more than one emulator";
-                    if (is_ambiguous) *is_ambiguous = true;
-                    result = nullptr;
-                    break;
-                }
-                result = t;
-            } else if (type == kTransportAny) {
-                if (result) {
-                    *error_out = "more than one device/emulator";
-                    if (is_ambiguous) *is_ambiguous = true;
-                    result = nullptr;
-                    break;
-                }
-                result = t;
-            }
-        }
-    }
-    // Read the state under the lock: callers off the main thread (wait-for-*) may find result
-    // freed once it is released.
-    ConnectionState state = result ? result->GetConnectionState() : kCsAny;
-    lock.unlock();
+    TransportRegistry::each_with(
+            false, choice,
+            [type, &transport_name, transport_id](TransportChoice& c, const atransport* t) {
+                return choose_transport(c, t, type, transport_name, transport_id);
+            });
+    if (choice.ambiguous) set_flag(is_ambiguous);
+    atransport* result = choice.id ? TransportRegistry::find_id(choice.id) : nullptr;
 
     if (result && !accept_any_state) {
         // The caller requires an active transport.
-        // Make sure that we're actually connected.
+        // Make sure that we're actually connected. The state was read under the transport lock:
+        // callers off the main thread (wait-for-*) may see result freed by now.
+        ConnectionState state = choice.state;
         switch (state) {
             case kCsConnecting:
-                *error_out = "device still connecting";
+                choice.error = "device still connecting";
                 result = nullptr;
                 break;
 
             case kCsAuthorizing:
-                *error_out = "device still authorizing";
+                choice.error = "device still authorizing";
                 result = nullptr;
                 break;
 
             case kCsUnauthorized: {
-                *error_out = "device unauthorized.\n";
-                char* ADB_VENDOR_KEYS = getenv("ADB_VENDOR_KEYS");
-                *error_out += "This adb server's $ADB_VENDOR_KEYS is ";
-                *error_out += ADB_VENDOR_KEYS ? ADB_VENDOR_KEYS : "not set";
-                *error_out += "\n";
-                *error_out += "Try 'adb kill-server' if that seems wrong.\n";
-                *error_out += "Otherwise check for a confirmation dialog on your device.";
+                choice.error = "device unauthorized.\n";
+                choice.error += "This adb server's $ADB_VENDOR_KEYS is ";
+                if (const char* keys = std::getenv("ADB_VENDOR_KEYS")) {
+                    choice.error += std::string(keys);
+                } else {
+                    choice.error += "not set";
+                }
+                choice.error += "\n";
+                choice.error += "Try 'adb kill-server' if that seems wrong.\n";
+                choice.error += "Otherwise check for a confirmation dialog on your device.";
                 result = nullptr;
                 break;
             }
 
             case kCsOffline:
-                *error_out = "device offline";
+                choice.error = "device offline";
                 result = nullptr;
                 break;
 
@@ -1121,33 +1495,31 @@ atransport* acquire_one_transport(TransportType type, const char* transport_name
     }
 
     if (result) {
-        if (state_out) *state_out = state;
-        *error_out = "success";
+        if (state_out) *state_out = choice.state;
+        choice.error = "success";
     }
+    *error_out = std::move(choice.error);
 
     return result;
 }
 
-bool ConnectionWaitable::WaitForConnection(std::chrono::milliseconds timeout,
-                                           ConnectionState* state) {
+std::optional<ConnectionState> ConnectionWaitable::WaitForConnection(
+        std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mutex_);
-    ScopedLockAssertion assume_locked(mutex_);
-    bool established = cv_.wait_for(lock, timeout, [&]() REQUIRES(mutex_) {
-        return connection_established_ready_;
-    }) && connection_established_;
-    if (state) *state = state_;
-    return established;
+    bool ready = cv_.wait_for(lock, timeout,
+                              [this]() REQUIRES(mutex_) { return connection_established_ready_; });
+    if (!ready || !connection_established_) return std::nullopt;
+    return state_;
 }
 
 void ConnectionWaitable::SetConnectionEstablished(bool success, ConnectionState state) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (connection_established_ready_) return;
-        connection_established_ready_ = true;
-        connection_established_ = success;
-        state_ = state;
-        DLOG(TRANSPORT) << android::base::StringPrintf("connection established with %d", success);
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (connection_established_ready_) return;
+    connection_established_ready_ = true;
+    connection_established_ = success;
+    state_ = state;
+    DLOG(TRANSPORT) << "connection established with " << success;
+    // Notified with the lock held now; the waiter still wakes once the lock is released.
     cv_.notify_one();
 }
 #endif
@@ -1155,25 +1527,31 @@ void ConnectionWaitable::SetConnectionEstablished(bool success, ConnectionState 
 atransport::~atransport() {
 #if ADB_HOST
     // If the connection callback had not been run before, run it now.
-    SetConnectionEstablished(false);
+    // (atransport cannot be moved, so the pointer is set; the checker cannot see that.)
+    if (connection_waitable_) connection_waitable_->SetConnectionEstablished(false);
 #endif
 }
 
+// send_packet hands over a raw apacket it owns from here on.
+__unsafe static std::unique_ptr<apacket> adopt_packet(apacket* p) {
+    return std::unique_ptr<apacket>(p);
+}
+
 int atransport::Write(apacket* p) {
-    return this->connection()->Write(std::unique_ptr<apacket>(p)) ? 0 : -1;
+    return ConnectionOf::write(this, adopt_packet(p)) ? 0 : -1;
 }
 
 void atransport::Reset() {
     if (!kicked_.exchange(true)) {
-        LOG(INFO) << "resetting transport " << this << " " << this->name;
-        this->connection()->Reset();
+        LOG(INFO) << "resetting transport " << id << " " << this->name;
+        ConnectionOf::reset(this);
     }
 }
 
 void atransport::Kick() {
     if (!kicked_.exchange(true)) {
-        LOG(INFO) << "kicking transport " << this << " " << this->name;
-        this->connection()->Stop();
+        LOG(INFO) << "kicking transport " << id << " " << this->name;
+        ConnectionOf::stop(this);
     }
 }
 
@@ -1192,12 +1570,9 @@ bool atransport::Attach(std::string* error) {
     DLOG(TRANSPORT) << android::base::StringPrintf("%s: attach", name.c_str());
     CHECK_LOOPER_THREAD();
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!connection_->SupportsDetach()) {
-            *error = "attach/detach not supported";
-            return false;
-        }
+    if (!ConnectionOf::supports_detach(this)) {
+        *error = "attach/detach not supported";
+        return false;
     }
 
     if (GetConnectionState() != ConnectionState::kCsDetached) {
@@ -1207,11 +1582,8 @@ bool atransport::Attach(std::string* error) {
 
     ResetKeys();
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!connection_->Attach(error)) {
-            return false;
-        }
+    if (!ConnectionOf::attach(this, error)) {
+        return false;
     }
 
     send_connect(this);
@@ -1222,12 +1594,9 @@ bool atransport::Detach(std::string* error) {
     DLOG(TRANSPORT) << android::base::StringPrintf("%s: detach", name.c_str());
     CHECK_LOOPER_THREAD();
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!connection_->SupportsDetach()) {
-            *error = "attach/detach not supported!";
-            return false;
-        }
+    if (!ConnectionOf::supports_detach(this)) {
+        *error = "attach/detach not supported!";
+        return false;
     }
 
     if (GetConnectionState() == ConnectionState::kCsDetached) {
@@ -1237,11 +1606,8 @@ bool atransport::Detach(std::string* error) {
 
     handle_offline(this);
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!connection_->Detach(error)) {
-            return false;
-        }
+    if (!ConnectionOf::detach(this, error)) {
+        return false;
     }
 
     this->SetConnectionState(kCsDetached);
@@ -1250,8 +1616,22 @@ bool atransport::Detach(std::string* error) {
 #endif  // ADB_HOST
 
 void atransport::SetConnection(std::shared_ptr<Connection> connection) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    connection_ = std::shared_ptr<Connection>(std::move(connection));
+    connection_.set(std::move(connection));
+}
+
+// Posts handle_packet(p, t) to the looper, which takes ownership of p. t outlives it: t is freed by
+// fdevent_unregister_transport, posted only after Stop() has joined the thread calling this.
+__unsafe static void post_packet(atransport* t, std::unique_ptr<apacket> p) {
+    uintptr_t packet = reinterpret_cast<uintptr_t>(p.release());
+    uintptr_t addr = reinterpret_cast<uintptr_t>(t);
+    fdevent_run_on_looper([packet, addr]() {
+        handle_packet(reinterpret_cast<apacket*>(packet), reinterpret_cast<atransport*>(addr));
+    });
+}
+
+static void offline_and_destroy(atransport* t) {
+    handle_offline(t);
+    transport_destroy(t);
 }
 
 bool atransport::HandleRead(std::unique_ptr<apacket> p) {
@@ -1261,21 +1641,17 @@ bool atransport::HandleRead(std::unique_ptr<apacket> p) {
     }
 
     DLOG(TRANSPORT) << dump_packet(name.c_str(), "from remote", p.get());
-    apacket* packet = p.release();
 
     // This needs to run on the looper thread since the associated fdevent
     // message pump exists in that context.
-    fdevent_run_on_looper([packet, this]() { handle_packet(packet, this); });
+    post_packet(this, std::move(p));
 
     return true;
 }
 
 void atransport::HandleError(const std::string& error) {
     LOG(INFO) << serial_name() << ": connection terminated: " << error;
-    fdevent_run_on_looper([this]() {
-        handle_offline(this);
-        transport_destroy(this);
-    });
+    run_on_looper(offline_and_destroy, this);
 }
 
 void atransport::update_version(int version, size_t payload) {
@@ -1296,9 +1672,16 @@ size_t atransport::get_max_payload() const {
 }
 
 #if ADB_HOST
+static bool read_burst_mode() {
+    if (const char* env = std::getenv("ADB_BURST_MODE")) {
+        std::string value = env;
+        return value == "1";
+    }
+    return false;
+}
+
 bool burst_mode_enabled() {
-    static const char* env = getenv("ADB_BURST_MODE");
-    static bool result = env && strcmp(env, "1") == 0;
+    static const bool result = read_burst_mode();
     return result;
 }
 #endif
@@ -1387,15 +1770,15 @@ void atransport::SetFeatures(const std::string& features_string) {
     delayed_ack_ = CanUseFeature(features_, kFeatureDelayedAck);
 }
 
-void atransport::AddDisconnect(adisconnect* disconnect) {
+__unsafe void atransport::AddDisconnect(adisconnect* disconnect) {
     disconnects_.push_back(disconnect);
 }
 
-void atransport::RemoveDisconnect(adisconnect* disconnect) {
+__unsafe void atransport::RemoveDisconnect(adisconnect* disconnect) {
     disconnects_.remove(disconnect);
 }
 
-void atransport::RunDisconnects() {
+__unsafe void atransport::RunDisconnects() {
     for (const auto& disconnect : disconnects_) {
         disconnect->func(disconnect->opaque, this);
     }
@@ -1403,29 +1786,33 @@ void atransport::RunDisconnects() {
 }
 
 #if ADB_HOST
+// ParseNetAddress takes its outputs by pointer.
+__unsafe static bool parse_net_address(const std::string& address, std::string& host, int& port) {
+    std::string error;
+    return android::base::ParseNetAddress(address, &host, &port, nullptr, &error);
+}
+
 bool atransport::MatchesTarget(const std::string& target) const {
     if (!name.empty()) {
         if (target == name) {
             return true;
         } else if (type == kTransportLocal) {
             // Local transports can match [tcp:|udp:]<hostname>[:port].
-            const char* local_target_ptr = target.c_str();
+            std::string local_target = target;
 
             // For fastboot compatibility, ignore protocol prefixes.
-            if (android::base::StartsWith(target, "tcp:") ||
-                android::base::StartsWith(target, "udp:")) {
-                local_target_ptr += 4;
+            if (target.starts_with("tcp:") || target.starts_with("udp:")) {
+                local_target = target.substr(4);
             }
 
             // Parse our |serial| and the given |target| to check if the hostnames and ports match.
-            std::string serial_host, error;
+            std::string serial_host;
             int serial_port = -1;
-            if (android::base::ParseNetAddress(name, &serial_host, &serial_port, nullptr, &error)) {
+            if (parse_net_address(name, serial_host, serial_port)) {
                 // |target| may omit the port to default to ours.
                 std::string target_host;
                 int target_port = serial_port;
-                if (android::base::ParseNetAddress(local_target_ptr, &target_host, &target_port,
-                                                   nullptr, &error) &&
+                if (parse_net_address(local_target, target_host, target_port) &&
                     serial_host == target_host && serial_port == target_port) {
                     return true;
                 }
@@ -1442,15 +1829,16 @@ void atransport::SetConnectionEstablished(bool success) {
     connection_waitable_->SetConnectionEstablished(success, GetConnectionState());
 }
 
-ReconnectResult atransport::Reconnect() {
+// reconnect_ is a std::function the caller supplied; it is handed the raw transport.
+__unsafe ReconnectResult atransport::Reconnect() {
     return reconnect_(this);
 }
 
 // We use newline as our delimiter, make sure to never output it.
 static std::string sanitize(std::string str, bool alphanumeric) {
-    auto pred = alphanumeric ? [](const char c) { return !isalnum(c); }
-                             : [](const char c) { return c == '\n'; };
-    std::replace_if(str.begin(), str.end(), pred, '_');
+    for (size_t i = 0; i < str.size(); ++i) {
+        if (alphanumeric ? !isalnum(str[i]) : str[i] == '\n') str.at(i) = '_';
+    }
     return str;
 }
 
@@ -1485,10 +1873,12 @@ static adb::proto::ConnectionState adbStateFromProto(ConnectionState state) {
     }
 }
 
-static std::string transportListToProto(const std::list<atransport*>& sorted_transport_list,
-                                        bool text_version) {
+// Protobuf glue: add_device() returns a raw pointer into the message, and the serializers write
+// through std::string*. One function, since a parameter of the message type (it holds pointers)
+// is refused even in trusted code.
+__unsafe static std::string transportListToProto(bool text_version) {
     adb::proto::Devices devices;
-    for (const auto& t : sorted_transport_list) {
+    TransportRegistry::each_sorted([&devices](const atransport* t) {
         auto* device = devices.add_device();
         device->set_serial(t->name.c_str());
         device->set_connection_type(t->type == kTransportUsb ? adb::proto::ConnectionType::USB
@@ -1498,11 +1888,10 @@ static std::string transportListToProto(const std::list<atransport*>& sorted_tra
         device->set_product(sanitize(t->product, false));
         device->set_model(sanitize(t->model, true));
         device->set_device(sanitize(t->device, false));
-        device->set_negotiated_speed(t->connection()->NegotiatedSpeedMbps());
-        device->set_max_speed(t->connection()->MaxSpeedMbps());
+        device->set_negotiated_speed(ConnectionOf::negotiated_speed(t));
+        device->set_max_speed(ConnectionOf::max_speed(t));
         device->set_transport_id(t->id);
-    }
-
+    });
     std::string proto;
     if (text_version) {
         google::protobuf::TextFormat::PrintToString(devices, &proto);
@@ -1512,30 +1901,33 @@ static std::string transportListToProto(const std::list<atransport*>& sorted_tra
     return proto;
 }
 
-static void append_transport_info(std::string* result, const char* key, const std::string& value,
-                                  bool alphanumeric) {
+static void append_transport_info(std::string& result, std::string_view key,
+                                  const std::string& value, bool alphanumeric) {
     if (value.empty()) {
         return;
     }
 
-    *result += ' ';
-    *result += key;
-    *result += sanitize(value, alphanumeric);
+    result += ' ';
+    result += key;
+    result += sanitize(value, alphanumeric);
 }
 
-static void append_transport(const atransport* t, std::string* result, bool long_listing) {
+static void append_transport(const atransport* t, std::string& result, bool long_listing) {
     std::string serial = t->name;
     if (serial.empty()) {
         serial = "(no serial number)";
     }
 
     if (!long_listing) {
-        *result += serial;
-        *result += '\t';
-        *result += to_string(t->GetConnectionState());
+        result += serial;
+        result += '\t';
+        result += to_string(t->GetConnectionState());
     } else {
-        android::base::StringAppendF(result, "%-22s %s", serial.c_str(),
-                                     to_string(t->GetConnectionState()).c_str());
+        // StringAppendF("%-22s %s") before: the serial left-aligned in 22 columns.
+        result += serial;
+        if (serial.size() < 22) result.append(22 - serial.size(), ' ');
+        result += ' ';
+        result += to_string(t->GetConnectionState());
 
         append_transport_info(result, "", t->devpath, false);
         append_transport_info(result, "product:", t->product, false);
@@ -1544,49 +1936,42 @@ static void append_transport(const atransport* t, std::string* result, bool long
 
         // Put id at the end, so that anyone parsing the output here can always find it by scanning
         // backwards from newlines, even with hypothetical devices named 'transport_id:1'.
-        *result += " transport_id:";
-        *result += std::to_string(t->id);
+        result += " transport_id:";
+        result += std::to_string(t->id);
     }
-    *result += '\n';
+    result += '\n';
 }
 
-static std::string transportListToText(const std::list<atransport*>& sorted_transport_list,
-                                       bool long_listing) {
+static std::string transportListToText(bool long_listing) {
     std::string result;
-    for (const auto& t : sorted_transport_list) {
-        append_transport(t, &result, long_listing);
+    if (long_listing) {
+        TransportRegistry::each_sorted(
+                result, [](std::string& r, const atransport* t) { append_transport(t, r, true); });
+    } else {
+        TransportRegistry::each_sorted(
+                result, [](std::string& r, const atransport* t) { append_transport(t, r, false); });
     }
     return result;
 }
 
 std::string list_transports(TrackerOutputType outputType) {
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-
-    auto sorted_transport_list = transport_list;
-    sorted_transport_list.sort([](atransport*& x, atransport*& y) {
-        if (x->type != y->type) {
-            return x->type < y->type;
-        }
-        return x->name < y->name;
-    });
-
     switch (outputType) {
         case SHORT_TEXT:
         case LONG_TEXT: {
-            return transportListToText(sorted_transport_list, outputType == LONG_TEXT);
+            return transportListToText(outputType == LONG_TEXT);
         }
         case PROTOBUF:
         case TEXT_PROTOBUF: {
-            return transportListToProto(sorted_transport_list, outputType == TEXT_PROTOBUF);
+            return transportListToProto(outputType == TEXT_PROTOBUF);
         }
     }
 }
 
 void close_devices(std::function<bool(const atransport*)> predicate, bool reset) {
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    for (auto& t : transport_list) {
-        if (!predicate(t)) {
-            continue;
+    const auto& pred = predicate;
+    TransportRegistry::each(false, [&pred, reset](atransport* t) {
+        if (!pred(t)) {
+            return true;
         }
 
         if (reset) {
@@ -1594,7 +1979,8 @@ void close_devices(std::function<bool(const atransport*)> predicate, bool reset)
         } else {
             t->Kick();
         }
-    }
+        return true;
+    });
 }
 
 void close_usb_devices(bool reset) {
@@ -1603,24 +1989,12 @@ void close_usb_devices(bool reset) {
 }
 #endif
 
-// Return true is the transport_name is not part of the transport list
-static bool validate_transport_list(const std::list<atransport*>& list,
-                                    const std::string& transport_name, atransport* t, int* error) {
-    for (const auto& transport : list) {
-        if (transport_name != transport->name) {
-            continue;
-        }
-
-        const std::string list_name(&list == &pending_list ? "pending" : "transport");
-        DLOG(TRANSPORT) << "socket transport " << transport->name << " is already in the "
-                        << list_name << " list and fails to register";
-        delete t;
-        if (error) {
-            *error = EALREADY;
-        }
-        return false;
-    }
-    return true;
+// errno and the optional out-parameter of register_socket_transport.
+__unsafe static void set_error(int* error, int value) {
+    if (error) *error = value;
+}
+__unsafe static int last_errno() {
+    return errno;
 }
 
 bool register_socket_transport(unique_fd s, std::string transport_name, int port, bool is_emulator,
@@ -1631,15 +2005,18 @@ bool register_socket_transport(unique_fd s, std::string transport_name, int port
     CHECK_NOT_LOOPER_THREAD();
 #endif
 
-    atransport* t = new atransport(kTransportLocal, std::move(reconnect), kCsOffline);
+    atransport* t = TransportRegistry::make_local();
+    // Set after construction: passing the callback to the factory made the checker take t to
+    // borrow from it (PORT.md, transport.cpp rule gaps).
+    t->SetReconnect(std::move(reconnect));
     t->use_tls = use_tls;
     t->name = std::move(transport_name);
 
-    DLOG(TRANSPORT) << android::base::StringPrintf(
-            "transport: %s init'ing for socket %d, on port %d", t->name.c_str(), s.get(), port);
+    DLOG(TRANSPORT) << "transport: " << t->name << " init'ing for socket " << s.get()
+                    << ", on port " << port;
     if (init_socket_transport(t, std::move(s), port, is_emulator) < 0) {
-        delete t;
-        if (error) *error = errno;
+        TransportRegistry::free(t);
+        set_error(error, last_errno());
         return false;
     }
 
@@ -1647,18 +2024,13 @@ bool register_socket_transport(unique_fd s, std::string transport_name, int port
     // or pending list of transports. This is done to reject attempts to connect to a device we are
     // already connected to (e.g.: An adb device with a tcp port 5555 should only be connected to
     // once.
-    std::unique_lock<std::recursive_mutex> lock(transport_lock);
-    if (!validate_transport_list(pending_list, t->name, t, error)) {
+    std::string name = t->name;
+    if (std::optional<std::string> list = TransportRegistry::add_pending_unless_named(t)) {
+        DLOG(TRANSPORT) << "socket transport " << name << " is already in the " << *list
+                        << " list and fails to register";
+        set_error(error, EALREADY);
         return false;
     }
-
-    if (!validate_transport_list(transport_list, t->name, t, error)) {
-        return false;
-    }
-
-    pending_list.push_front(t);
-
-    lock.unlock();
 
 #if ADB_HOST
     auto waitable = t->connection_waitable();
@@ -1672,14 +2044,14 @@ bool register_socket_transport(unique_fd s, std::string transport_name, int port
 #if ADB_HOST
     // Not t->GetConnectionState(): once the waitable is set, the main thread may kick and
     // delete t (adb disconnect from another client) before this thread runs.
-    ConnectionState state = kCsAny;
-    if (!waitable->WaitForConnection(std::chrono::seconds(10), &state)) {
-        if (error) *error = ETIMEDOUT;
+    std::optional<ConnectionState> state = waitable->WaitForConnection(std::chrono::seconds(10));
+    if (!state) {
+        set_error(error, ETIMEDOUT);
         return false;
     }
 
-    if (state == kCsUnauthorized) {
-        if (error) *error = EPERM;
+    if (*state == kCsUnauthorized) {
+        set_error(error, EPERM);
         return false;
     }
 #endif
@@ -1689,22 +2061,13 @@ bool register_socket_transport(unique_fd s, std::string transport_name, int port
 
 #if ADB_HOST
 atransport* find_transport(const char* transport_name) {
-    atransport* result = nullptr;
-
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    for (auto& t : transport_list) {
-        if (strcmp(transport_name, t->name.c_str()) == 0) {
-            result = t;
-            break;
-        }
-    }
-
-    return result;
+    std::optional<std::string> name = opt_string(transport_name);
+    if (!name) return nullptr;
+    return TransportRegistry::find_name(std::move(*name));
 }
 
 void kick_all_tcp_devices() {
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    for (auto& t : transport_list) {
+    TransportRegistry::each(false, [](atransport* t) {
         if (t->IsTcpDevice()) {
             // Kicking breaks the read_transport thread of this transport out of any read, then
             // the read_transport thread will notify the main thread to make this transport
@@ -1712,60 +2075,53 @@ void kick_all_tcp_devices() {
             // Finally, this transport will be closed and freed in the main thread.
             t->Kick();
         }
-    }
-    reconnect_handler.CheckForKicked();
+        return true;
+    });
+    ReconnectHandler::Get().CheckForKicked();
 }
 
 #if ADB_HOST
 void register_libusb_transport(std::shared_ptr<Connection> connection, const char* transport_name,
                                const char* devpath, unsigned writeable) {
-    atransport* t = new atransport(kTransportUsb, writeable ? kCsOffline : kCsNoPerm);
-    if (transport_name) {
-        t->name = transport_name;
+    atransport* t = TransportRegistry::make_usb(writeable ? kCsOffline : kCsNoPerm);
+    if (std::optional<std::string> name = opt_string(transport_name)) {
+        t->name = *name;
     }
-    if (devpath) {
-        t->devpath = devpath;
+    if (std::optional<std::string> path = opt_string(devpath)) {
+        t->devpath = *path;
     }
 
     t->SetConnection(std::move(connection));
 
-    {
-        std::lock_guard<std::recursive_mutex> lock(transport_lock);
-        pending_list.push_front(t);
-    }
+    TransportRegistry::add_pending(t);
 
     register_transport(t);
 }
 
 void register_usb_transport(usb_handle* usb, const char* serial, const char* devpath,
                             unsigned writeable) {
-    atransport* t = new atransport(kTransportUsb, writeable ? kCsOffline : kCsNoPerm);
+    atransport* t = TransportRegistry::make_usb(writeable ? kCsOffline : kCsNoPerm);
+    std::optional<std::string> serial_str = opt_string(serial);
 
-    DLOG(TRANSPORT) << android::base::StringPrintf(
-            "transport: %p init'ing for usb_handle %p (sn='%s')", t, usb, serial ? serial : "");
+    DLOG(TRANSPORT) << "transport: " << t->id << " init'ing for usb_handle (sn='"
+                    << serial_str.value_or(std::string()) << "')";
     init_usb_transport(t, usb);
-    if (serial) {
-        t->name = serial;
+    if (serial_str) {
+        t->name = *serial_str;
     }
 
-    if (devpath) {
-        t->devpath = devpath;
+    if (std::optional<std::string> path = opt_string(devpath)) {
+        t->devpath = *path;
     }
 
-    {
-        std::lock_guard<std::recursive_mutex> lock(transport_lock);
-        pending_list.push_front(t);
-    }
+    TransportRegistry::add_pending(t);
 
     register_transport(t);
 }
 
 // This should only be used for transports with connection_state == kCsNoPerm.
 void unregister_usb_transport(usb_handle* usb) {
-    std::lock_guard<std::recursive_mutex> lock(transport_lock);
-    transport_list.remove_if([usb](atransport* t) {
-        return t->GetUsbHandle() == usb && t->GetConnectionState() == kCsNoPerm;
-    });
+    TransportRegistry::remove_noperm_usb(usb);
 }
 #endif
 
@@ -1777,13 +2133,16 @@ void unregister_usb_transport(usb_handle* usb) {
 //   - adb reverse --remove-all : responds OKAY
 void atransport::UpdateReverseConfig(std::string_view service_addr) {
     CHECK_LOOPER_THREAD();
-    if (!android::base::ConsumePrefix(&service_addr, "reverse:")) {
+    if (!service_addr.starts_with("reverse:")) {
         return;
     }
+    service_addr.remove_prefix(std::string_view("reverse:").size());
 
-    if (android::base::ConsumePrefix(&service_addr, "forward:")) {
+    if (service_addr.starts_with("forward:")) {
+        service_addr.remove_prefix(std::string_view("forward:").size());
         // forward:[norebind:]<remote>;<local>
-        bool norebind = android::base::ConsumePrefix(&service_addr, "norebind:");
+        bool norebind = service_addr.starts_with("norebind:");
+        if (norebind) service_addr.remove_prefix(std::string_view("norebind:").size());
         auto it = service_addr.find(';');
         if (it == std::string::npos) {
             return;
@@ -1798,7 +2157,8 @@ void atransport::UpdateReverseConfig(std::string_view service_addr) {
 
         std::string local(service_addr.substr(it + 1));
         reverse_forwards_[remote] = local;
-    } else if (android::base::ConsumePrefix(&service_addr, "killforward:")) {
+    } else if (service_addr.starts_with("killforward:")) {
+        service_addr.remove_prefix(std::string_view("killforward:").size());
         // kill-forward:<remote>
         auto it = service_addr.find(';');
         if (it != std::string::npos) {

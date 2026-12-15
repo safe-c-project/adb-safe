@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -37,6 +38,16 @@
 #include <android-base/macros.h>
 #include <android-base/thread_annotations.h>
 #include <openssl/rsa.h>
+
+#ifndef __SAFE_CXX__
+#define __unsafe
+#endif
+// Marks a smart pointer field that may be null, which the checker otherwise assumes it is not.
+#ifdef __SAFE_CXX__
+#define ADB_NULLABLE _Nullable
+#else
+#define ADB_NULLABLE
+#endif
 
 #include "adb.h"
 #include "adb_unique_fd.h"
@@ -106,10 +117,12 @@ extern const char* const kFeatureDevRaw;
 // support for `auto-setup-adb-over-wifi`, allowing pairing from USB without user intervention.
 extern const char* const kFeatureAutoSetupAdbOverWifi;
 
-TransportId NextTransportId();
+__unsafe TransportId NextTransportId();
 
 // Abstraction for a non-blocking packet transport.
-struct Connection {
+// Marked an owner for -fsafe-cxx: its one borrow, transport_, points back at the atransport
+// that owns it, and a parameter of a type holding a borrow is refused even in trusted code.
+struct [[gsl::Owner]] Connection {
     Connection() = default;
     virtual ~Connection() = default;
 
@@ -138,7 +151,7 @@ struct Connection {
         return false;
     }
 
-    std::string Serial() const;
+    __unsafe std::string Serial() const;
 
     atransport* transport_ = nullptr;
 
@@ -176,24 +189,26 @@ struct BlockingConnection {
     virtual uint64_t MaxSpeedMbps() { return 0; }
 };
 
-struct BlockingConnectionAdapter : public Connection {
+// Trusted: owns the read and write std::threads (not on the checked list) and joins them in Stop().
+struct __unsafe BlockingConnectionAdapter : public Connection {
     explicit BlockingConnectionAdapter(std::unique_ptr<BlockingConnection> connection);
 
-    virtual ~BlockingConnectionAdapter();
+    __unsafe virtual ~BlockingConnectionAdapter();
 
-    virtual bool Write(std::unique_ptr<apacket> packet) override final;
+    __unsafe virtual bool Write(std::unique_ptr<apacket> packet) override final;
 
-    virtual bool Start() override final;
-    virtual void Stop() override final;
-    virtual bool DoTlsHandshake(RSA* key, std::string* auth_key) override final;
+    __unsafe virtual bool Start() override final;
+    __unsafe virtual void Stop() override final;
+    __unsafe virtual bool DoTlsHandshake(RSA* key, std::string* auth_key) override final;
 
-    virtual void Reset() override final;
+    __unsafe virtual void Reset() override final;
 
     virtual uint64_t NegotiatedSpeedMbps() override { return underlying_->NegotiatedSpeedMbps(); }
     virtual uint64_t MaxSpeedMbps() override { return underlying_->MaxSpeedMbps(); }
 
   private:
-    void StartReadThread() REQUIRES(mutex_);
+    __unsafe void StartReadThread() REQUIRES(mutex_);
+    __unsafe std::unique_ptr<apacket> NextWrite();
     bool started_ GUARDED_BY(mutex_) = false;
     bool stopped_ GUARDED_BY(mutex_) = false;
 
@@ -214,17 +229,20 @@ struct FdConnection : public BlockingConnection {
 
     bool Read(apacket* packet) override final;
     bool Write(apacket* packet) override final;
-    bool DoTlsHandshake(RSA* key, std::string* auth_key) override final;
+    // OpenSSL and setsockopt glue: raw key and timeval pointers.
+    __unsafe bool DoTlsHandshake(RSA* key, std::string* auth_key) override final;
 
     void Close() override;
     virtual void Reset() override final { Close(); }
 
   private:
-    bool DispatchRead(void* buf, size_t len);
-    bool DispatchWrite(void* buf, size_t len);
+    // ReadFdExactly/WriteFdExactly and TlsConnection take a pointer and a length.
+    __unsafe bool DispatchRead(std::span<char> buf);
+    __unsafe bool DispatchWrite(std::span<const char> buf);
 
     unique_fd fd_;
-    std::unique_ptr<adb::tls::TlsConnection> tls_;
+    // Null until a TLS handshake succeeds.
+    std::unique_ptr<adb::tls::TlsConnection> ADB_NULLABLE tls_;
 };
 
 // Waits for a transport's connection to be not pending. This is a separate
@@ -239,11 +257,10 @@ class ConnectionWaitable {
     // atransport, or the specified timeout has elapsed. Can be called from any
     // thread.
     //
-    // Returns true if the CNXN packet was received in a timely fashion, false
-    // otherwise. If |state| is not null, it gets the transport's state as it
-    // was when the connection was established: the transport itself may be
-    // gone by the time the wait returns.
-    bool WaitForConnection(std::chrono::milliseconds timeout, ConnectionState* state = nullptr);
+    // Returns the transport's state as it was when the connection was
+    // established if the CNXN packet was received in a timely fashion, nullopt
+    // otherwise. The transport itself may be gone by the time the wait returns.
+    std::optional<ConnectionState> WaitForConnection(std::chrono::milliseconds timeout);
 
     // Can be called from any thread when the connection stops being pending.
     // Only the first invocation will be acknowledged, the rest will be no-ops.
@@ -269,6 +286,25 @@ enum class ReconnectResult {
 struct usb_handle;
 #endif
 
+// The one piece of atransport that several threads touch: the reconnect thread swaps the
+// connection while the main thread and the transport threads read it. Keeping the lock here, not
+// in atransport, leaves the rest of atransport confined to the main thread.
+class ConnectionSlot {
+  public:
+    std::shared_ptr<Connection> get() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return connection_;
+    }
+    void set(std::shared_ptr<Connection> connection) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        connection_ = std::move(connection);
+    }
+
+  private:
+    std::mutex mutex_;
+    std::shared_ptr<Connection> connection_;
+};
+
 class atransport : public enable_weak_from_this<atransport> {
   public:
     // TODO(danalbert): We expose waaaaaaay too much stuff because this was
@@ -283,7 +319,6 @@ class atransport : public enable_weak_from_this<atransport> {
           type(t),
           kicked_(false),
           connection_state_(state),
-          connection_(nullptr),
           reconnect_(std::move(reconnect)) {
 #if ADB_HOST
         connection_waitable_ = std::make_shared<ConnectionWaitable>();
@@ -308,10 +343,7 @@ class atransport : public enable_weak_from_this<atransport> {
     void SetConnectionState(ConnectionState state);
 
     void SetConnection(std::shared_ptr<Connection> connection);
-    std::shared_ptr<Connection> connection() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return connection_;
-    }
+    std::shared_ptr<Connection> connection() { return connection_.get(); }
 
     bool HandleRead(std::unique_ptr<apacket> p);
     void HandleError(const std::string& error);
@@ -381,9 +413,10 @@ class atransport : public enable_weak_from_this<atransport> {
     // Loads the transport's feature set from the given string.
     void SetFeatures(const std::string& features_string);
 
-    void AddDisconnect(adisconnect* disconnect);
-    void RemoveDisconnect(adisconnect* disconnect);
-    void RunDisconnects();
+    // adisconnect is a C callback record the caller owns; the list holds raw pointers to them.
+    __unsafe void AddDisconnect(adisconnect* disconnect);
+    __unsafe void RemoveDisconnect(adisconnect* disconnect);
+    __unsafe void RunDisconnects();
 
 #if ADB_HOST
     bool Attach(std::string* error);
@@ -414,7 +447,9 @@ class atransport : public enable_weak_from_this<atransport> {
     std::shared_ptr<ConnectionWaitable> connection_waitable() { return connection_waitable_; }
 
     // Attempts to reconnect with the underlying Connection.
-    ReconnectResult Reconnect();
+    __unsafe ReconnectResult Reconnect();
+
+    void SetReconnect(ReconnectCallback reconnect) { reconnect_ = std::move(reconnect); }
 #endif
 
   private:
@@ -442,8 +477,9 @@ class atransport : public enable_weak_from_this<atransport> {
     std::shared_ptr<ConnectionWaitable> connection_waitable_;
 #endif
 
-    // The underlying connection object.
-    std::shared_ptr<Connection> connection_ GUARDED_BY(mutex_);
+    // The underlying connection object. Its own lock: the reconnect thread swaps it in
+    // (init_socket_transport_tcp) while the main thread and the transport threads read it.
+    ConnectionSlot connection_;
 
 #if ADB_HOST
     // USB handle for the connection, if available.
@@ -452,8 +488,6 @@ class atransport : public enable_weak_from_this<atransport> {
 
     // A callback that will be invoked when the atransport needs to reconnect.
     ReconnectCallback reconnect_;
-
-    std::mutex mutex_;
 
     bool delayed_ack_ = false;
 
@@ -468,10 +502,10 @@ class atransport : public enable_weak_from_this<atransport> {
 };
 
 // --one-device command line parameter is eventually put here.
-void transport_set_one_device(const char* adb_one_device);
+__unsafe void transport_set_one_device(const char* adb_one_device);
 
 // Returns one device owned by this server of nullptr if all devices belong to server.
-const char* transport_get_one_device();
+__unsafe const char* transport_get_one_device();
 
 // Returns true if the adb server owns all devices, or `serial`.
 bool transport_server_owns_device(std::string_view serial);
