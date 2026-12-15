@@ -554,6 +554,8 @@ static void remote_socket_close(asocket* s) {
         DLOG(SOCKETS) << android::base::StringPrintf(
                 "RS(%d) peer->close()ing peer->id=%d peer->fd=%d", s->id, s->peer->id, s->peer->fd);
         s->peer->close(s->peer);
+        // close() freed the peer; the log line below must not read it.
+        s->peer = nullptr;
     }
     DLOG(SOCKETS) << android::base::StringPrintf(
             "entered remote_socket_close RS(%d) CLOSE fd=%d peer->fd=%d", s->id, s->fd,
