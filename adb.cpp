@@ -522,7 +522,7 @@ void handle_packet(apacket* p, atransport* t) {
         // target (e.g tcp:<ip>:8000), however we do not allow *any*
         // such requests - namely, those from (a potentially compromised)
         // adbd (reverse:forward: source) port transport.
-        if (!t->IsReverseConfigured(address.data())) {
+        if (!t->IsReverseConfigured(std::string(address))) {
             LOG(FATAL) << __func__ << " disallowed connect to " << address << " from "
                        << t->serial_name();
         }
