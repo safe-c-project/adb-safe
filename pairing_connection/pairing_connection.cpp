@@ -421,6 +421,13 @@ bool PairingConnectionCtx::DoExchangePeerInfo() {
     ::memcpy(&their_info_, p, sizeof(PeerInfo));
     p += sizeof(PeerInfo);
 
+    // Both users read |data| as a C string (pairing_server.cpp's std::string(data),
+    // adb_wifi.cpp's device_guid), so one without a NUL would be read past its end.
+    if (::memchr(their_info_.data, 0, sizeof(their_info_.data)) == nullptr) {
+        LOG(ERROR) << "PeerInfo data is not NUL-terminated";
+        return false;
+    }
+
     return true;
 }
 
