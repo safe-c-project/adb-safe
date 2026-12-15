@@ -862,6 +862,9 @@ static void fdevent_register_transport(atransport* t) {
                 send_connect(t);
             } else {
                 DLOG(TRANSPORT) << "transport:" << t->name << " failed to start.";
+                // Unregister it: left in pending_list, it would never be freed and would make
+                // every later connect to the same serial fail with EALREADY.
+                remove_transport(t);
                 return;
             }
         }
