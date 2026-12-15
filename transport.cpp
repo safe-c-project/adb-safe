@@ -951,7 +951,9 @@ static int qual_match(const std::string& to_test, const char* prefix, const std:
 
     for (char ch : qual) {
         if (sanitize_qual && !isalnum(ch)) ch = '_';
-        if (ch != *ptr++) return 0;
+        // Stop at the end of to_test: qual may hold a NUL (parse_banner keeps them), which would
+        // match the terminator and walk past it.
+        if (*ptr == '\0' || ch != *ptr++) return 0;
     }
 
     /* Everything matched so far.  Return true if *ptr is a NUL. */
