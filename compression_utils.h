@@ -165,6 +165,14 @@ struct BrotliDecoder final : public Decoder {
                 // Brotli guarantees as one of its invariants that if it returns NEEDS_MORE_INPUT,
                 // it will consume the entire input buffer passed in, so we don't have to worry
                 // about bytes left over in the front block with more input remaining.
+                if (finished_) {
+                    // No more input will be appended: the stream was truncated.
+                    if (input_buffer_.empty()) {
+                        LOG(ERROR) << "Brotli stream ended early";
+                        return DecodeResult::Error;
+                    }
+                    return DecodeResult::MoreOutput;
+                }
                 return DecodeResult::NeedInput;
             case BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT:
                 return DecodeResult::MoreOutput;
