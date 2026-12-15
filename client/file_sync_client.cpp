@@ -1568,7 +1568,7 @@ static bool remote_build_list(SyncConnection& sc, std::vector<copyinfo>* file_li
 
     // Put the files/dirs in rpath on the lists.
     auto callback = [&](unsigned mode, uint64_t size, uint64_t time, const char* name) {
-        if (IsDotOrDotDot(name)) {
+        if (name[0] == '\0' || IsDotOrDotDot(name)) {
             return;
         }
 
