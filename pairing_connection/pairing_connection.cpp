@@ -18,6 +18,11 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#else
+#include <sys/socket.h>
+#endif
 
 #include <functional>
 #include <memory>
@@ -162,11 +167,20 @@ PairingConnectionCtx::PairingConnectionCtx(Role role, const Data& pswd, const Pe
 }
 
 PairingConnectionCtx::~PairingConnectionCtx() {
-    // Force close the fd and wait for the worker thread to finish.
-    fd_.reset();
+    // Wake the worker with shutdown(), not close(): the worker and its TlsConnection keep using
+    // the fd number, which close() would free for the next accept() to reuse, and on Linux
+    // close() does not wake a thread blocked in read() on it. Close only after the join.
+    if (fd_.ok()) {
+#if defined(_WIN32)
+        ::shutdown(fd_.get(), SD_BOTH);
+#else
+        ::shutdown(fd_.get(), SHUT_RDWR);
+#endif
+    }
     if (thread_.joinable()) {
         thread_.join();
     }
+    fd_.reset();
 }
 
 bool PairingConnectionCtx::SetupTlsConnection() {
