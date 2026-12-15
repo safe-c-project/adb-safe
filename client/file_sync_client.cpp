@@ -1457,6 +1457,12 @@ bool do_sync_push(const std::vector<const char*>& srcs, const char* dst, bool sy
     if (!sc.IsValid()) return false;
     sc.SetQuiet(quiet);
 
+    // An empty destination would get a trailing separator and become the root directory.
+    if (dst[0] == '\0') {
+        sc.Error("destination path is empty");
+        return false;
+    }
+
     bool success = true;
     bool dst_exists;
     bool dst_isdir;
@@ -1679,6 +1685,12 @@ bool do_sync_pull(const std::vector<const char*>& srcs, const char* dst, bool co
     SyncConnection sc;
     if (!sc.IsValid()) return false;
     sc.SetQuiet(quiet);
+
+    // An empty destination would get a trailing separator and become the root directory.
+    if (dst[0] == '\0') {
+        sc.Error("destination path is empty");
+        return false;
+    }
 
     bool success = true;
     struct stat st;
