@@ -16,15 +16,17 @@
 
 #pragma once
 
+#include <span>
 #include <string>
 #include <vector>
 
 #include "file_sync_protocol.h"
 
 bool do_sync_ls(const char* path);
-bool do_sync_push(const std::vector<const char*>& srcs, const char* dst, bool sync,
+// srcs is a span, not a vector, for -fsafe-cxx: a vector of pointers is a class holding borrows.
+bool do_sync_push(std::span<const char* const> srcs, const char* dst, bool sync,
                   CompressionType compression, bool dry_run, bool quiet);
-bool do_sync_pull(const std::vector<const char*>& srcs, const char* dst, bool copy_attrs,
+bool do_sync_pull(std::span<const char* const> srcs, const char* dst, bool copy_attrs,
                   CompressionType compression, const char* name = nullptr, bool quiet = false);
 
 bool do_sync_sync(const std::string& lpath, const std::string& rpath, bool list_only,
