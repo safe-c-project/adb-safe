@@ -382,6 +382,11 @@ bool BlockingConnectionAdapter::DoTlsHandshake(RSA* key, std::string* auth_key) 
     if (read_thread_.joinable()) {
         read_thread_.join();
     }
+    // A Stop() that ran between the STLS packet and this lock has already joined the threads;
+    // a read thread started now would never be joined, and ~std::thread on it aborts.
+    if (stopped_) {
+        return false;
+    }
     bool success = this->underlying_->DoTlsHandshake(key, auth_key);
     StartReadThread();
     return success;
