@@ -812,6 +812,16 @@ static void fdevent_unregister_transport(atransport* t) {
 }
 
 static void fdevent_register_transport(atransport* t) {
+#if ADB_HOST
+    // A kick that lands while the reconnect thread is inside Reconnect() stops a connection that
+    // was not started yet, so it does nothing; starting it now would bring back a transport the
+    // user disconnected, and leave it unkickable (kicked_ is already set).
+    if (t->kicked()) {
+        DLOG(TRANSPORT) << "transport " << t->name << " was kicked before it started";
+        remove_transport(t);
+        return;
+    }
+#endif
     auto state = to_string(t->GetConnectionState());
     DLOG(TRANSPORT) << "registering: " << t->name << " state=" << state << " type=" << t->type;
 
