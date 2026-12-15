@@ -484,7 +484,8 @@ bool transport_server_owns_device(std::string_view dev_path, std::string_view se
  */
 atransport* acquire_one_transport(TransportType type, const char* transport_name,
                                   TransportId transport_id, bool* is_ambiguous,
-                                  std::string* error_out, bool accept_any_state = false);
+                                  std::string* error_out, bool accept_any_state = false,
+                                  ConnectionState* state_out = nullptr);
 void kick_transport(atransport* t, bool reset = false);
 void update_transports();
 

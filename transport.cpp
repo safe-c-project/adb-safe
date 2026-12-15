@@ -988,7 +988,8 @@ bool transport_server_owns_device(std::string_view dev_path, std::string_view se
 
 atransport* acquire_one_transport(TransportType type, const char* transport_name,
                                   TransportId transport_id, bool* is_ambiguous,
-                                  std::string* error_out, bool accept_any_state) {
+                                  std::string* error_out, bool accept_any_state,
+                                  ConnectionState* state_out) {
     atransport* result = nullptr;
 
     if (transport_id != 0) {
@@ -1054,12 +1055,14 @@ atransport* acquire_one_transport(TransportType type, const char* transport_name
             }
         }
     }
+    // Read the state under the lock: callers off the main thread (wait-for-*) may find result
+    // freed once it is released.
+    ConnectionState state = result ? result->GetConnectionState() : kCsAny;
     lock.unlock();
 
     if (result && !accept_any_state) {
         // The caller requires an active transport.
         // Make sure that we're actually connected.
-        ConnectionState state = result->GetConnectionState();
         switch (state) {
             case kCsConnecting:
                 *error_out = "device still connecting";
@@ -1094,6 +1097,7 @@ atransport* acquire_one_transport(TransportType type, const char* transport_name
     }
 
     if (result) {
+        if (state_out) *state_out = state;
         *error_out = "success";
     }
 
