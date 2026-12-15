@@ -297,12 +297,13 @@ bool PairingConnectionCtx::Start(int fd, ResultCallback cb, void* opaque) {
     if (fd < 0) {
         return false;
     }
-    fd_.reset(fd);
-
+    // Claim the one start before taking the fd: a second Start() must not close the fd a running
+    // worker uses, and on false the caller still owns |fd| (pairing_server.cpp closes it).
     State expected = State::Ready;
     if (!state_.compare_exchange_strong(expected, State::ExchangingMsgs)) {
         return false;
     }
+    fd_.reset(fd);
 
     cb_ = cb;
     opaque_ = opaque;
