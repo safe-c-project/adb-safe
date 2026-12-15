@@ -278,6 +278,11 @@ struct LZ4Decoder final : public Decoder {
         *output = std::span<char>(output_buffer_.data(), available_out);
 
         if (finished_) {
+            // With no input left, a frame that is not done and gives no output never will.
+            if (input_buffer_.empty() && !lz4_done_ && available_out == 0) {
+                LOG(ERROR) << "LZ4 stream ended early";
+                return DecodeResult::Error;
+            }
             return input_buffer_.empty() && lz4_done_ ? DecodeResult::Done
                                                       : DecodeResult::MoreOutput;
         }
