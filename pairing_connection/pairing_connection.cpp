@@ -285,7 +285,7 @@ void PairingConnectionCtx::CreateHeader(PairingPacketHeader* header,
 
 bool PairingConnectionCtx::CheckHeaderType(adb::proto::PairingPacket::Type expected_type,
                                            uint8_t actual) {
-    uint8_t expected = *reinterpret_cast<uint8_t*>(&expected_type);
+    uint8_t expected = static_cast<uint8_t>(expected_type);
     if (actual != expected) {
         LOG(ERROR) << "Unexpected header type (expected=" << static_cast<uint32_t>(expected)
                    << " actual=" << static_cast<uint32_t>(actual) << ")";
