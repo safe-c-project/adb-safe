@@ -60,8 +60,10 @@ struct PairingResultWaiter {
                 memcpy(&(p->peer_info_), peer_info, sizeof(PeerInfo));
             }
             p->is_valid_ = (peer_info != nullptr);
+            // Notify before unlocking: once the lock is released with is_valid_ set, the waiter
+            // can wake spuriously, return and destroy *p before a later notify_one runs.
+            p->cv_.notify_one();
         }
-        p->cv_.notify_one();
     }
 };  // PairingResultWaiter
 
