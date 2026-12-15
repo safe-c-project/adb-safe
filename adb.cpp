@@ -1624,8 +1624,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
         if (s->transport) {
             return s->transport;
         } else {
-            std::string error;
-            return acquire_one_transport(type, serial, transport_id, nullptr, &error);
+            return acquire_one_transport(type, serial, transport_id, nullptr, error);
         }
     };
     if (handle_forward_request(service_str.c_str(), transport_acquirer, reply_fd)) {
