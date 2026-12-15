@@ -260,8 +260,11 @@ bool PairingConnectionCtx::ReadHeader(PairingPacketHeader* header) {
     }
     header->type = *p;
     ++p;
-    // Last, the payload size
-    header->payload = ntohl(*(reinterpret_cast<uint32_t*>(p)));
+    // Last, the payload size. p is two bytes into the buffer, so copy it out rather than
+    // loading through a misaligned uint32_t*.
+    uint32_t payload;
+    ::memcpy(&payload, p, sizeof(payload));
+    header->payload = ntohl(payload);
     if (header->payload == 0 || header->payload > kMaxPayloadSize) {
         LOG(ERROR) << "header payload not within a safe payload size (size=" << header->payload
                    << ")";
