@@ -182,10 +182,16 @@ foreach(t ${TESTS})
 endforeach()
 # Regression tests of the port, which build against the original sources too.
 file(GLOB PORT_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cpp)
+list(FILTER PORT_TESTS EXCLUDE REGEX "incremental_")
 # commandline_test uses std::string::contains.
 set_source_files_properties(${A}/client/commandline_test.cpp PROPERTIES COMPILE_OPTIONS -std=c++2b)
 add_executable(adb_test EXCLUDE_FROM_ALL ${A}/apacket_reader.cpp ${TEST_SRCS} ${PORT_TESTS})
 target_link_libraries(adb_test adbhost ${BREW}/googletest/lib/libgtest.a ${BREW}/googletest/lib/libgmock.a
+  ${BREW}/googletest/lib/libgtest_main.a)
+# These need the real adb_query, which console_test replaces in adb_test.
+file(GLOB INCREMENTAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental_*_test.cpp)
+add_executable(incremental_test EXCLUDE_FROM_ALL ${INCREMENTAL_TESTS})
+target_link_libraries(incremental_test adbhost ${BREW}/googletest/lib/libgtest.a
   ${BREW}/googletest/lib/libgtest_main.a)
 # key_test repeats a test name of rsa_2048_key_test, so it is a program of its own, as upstream.
 add_executable(key_test EXCLUDE_FROM_ALL ${A}/crypto/tests/key_test.cpp)

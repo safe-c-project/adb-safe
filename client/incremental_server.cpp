@@ -643,7 +643,7 @@ bool IncrementalServer::Serve() {
                 }
                 case PREFETCH: {
                     // Start prefetching for a file
-                    if (fileId < 0) {
+                    if (fileId < 0 || fileId >= (FileId)files_.size()) {
                         fprintf(stderr,
                                 "Received invalid prefetch request for file_id %" PRId16 "\n",
                                 fileId);
