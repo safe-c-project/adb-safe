@@ -25,6 +25,7 @@
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -32,7 +33,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include <android-base/macros.h>
@@ -495,7 +495,7 @@ class atransport : public enable_weak_from_this<atransport> {
     // Track remote addresses against local addresses (configured)
     // through `adb reverse` commands.
     // Access constrained to primary thread by virtue of check_main_thread().
-    std::unordered_map<std::string, std::string> reverse_forwards_;
+    std::map<std::string, std::string> reverse_forwards_;
 #endif
 
     DISALLOW_COPY_AND_ASSIGN(atransport);

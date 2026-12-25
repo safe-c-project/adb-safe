@@ -410,8 +410,7 @@ struct TransferLedger {
     std::string TransferRate() {
         if (bytes_transferred == 0) return "";
 
-        std::chrono::duration<double> duration;
-        duration = std::chrono::steady_clock::now() - start_time;
+        const std::chrono::duration<double> duration = std::chrono::steady_clock::now() - start_time;
 
         double s = duration.count();
         if (s == 0) {

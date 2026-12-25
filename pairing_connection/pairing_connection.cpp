@@ -523,8 +523,7 @@ bool PairingConnectionCtx::Start(int fd, Sink sink) {
 
     // Claim the one start before taking the fd: a second Start() must not close the fd a running
     // worker uses, and on false the caller still owns |fd| (pairing_server.cpp closes it).
-    bool expected = false;
-    if (!started_.compare_exchange_strong(expected, true)) {
+    if (started_.exchange(true)) {
         return false;
     }
 

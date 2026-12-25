@@ -374,7 +374,7 @@ static bool drain_closing_socket(int fd, unsigned event,
                                  std::chrono::steady_clock::time_point begin) {
     if (event & FDE_READ) {
         ssize_t rc;
-        std::array<char, BUFSIZ> buf;
+        std::array<char, BUFSIZ> buf{};
         while ((rc = read_into(fd, buf)) > 0) {
             continue;
         }

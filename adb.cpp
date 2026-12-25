@@ -775,7 +775,7 @@ void handle_packet(apacket* p, atransport* t) {
                 std::optional<int32_t> acked_bytes;
                 const std::string_view payload = payload_view(p->payload);
                 if (payload.size() == sizeof(int32_t)) {
-                    std::array<char, sizeof(int32_t)> bytes;
+                    std::array<char, sizeof(int32_t)> bytes{};
                     for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = payload[i];
                     const int32_t value = std::bit_cast<int32_t>(bytes);
                     // acked_bytes can be negative!
@@ -1377,7 +1377,7 @@ static std::optional<ForwardRequest> parse_forward_request(std::string_view serv
         req.well_formed = req.pieces.size() == 2 && !req.pieces[0].empty() &&
                           !req.pieces[1].empty() && req.pieces[1][0] != '*';
     }
-    return req;
+    return std::make_optional(std::move(req));
 }
 
 // The transport a forward request applies to, chosen only for forward/killforward: `fixed`
