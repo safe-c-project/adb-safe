@@ -59,7 +59,7 @@ struct Block {
         data_ = std::exchange(move.data_, nullptr);
         capacity_ = std::exchange(move.capacity_, 0);
         size_ = std::exchange(move.size_, 0);
-        position_ = std::exchange(move.size_, 0);
+        position_ = std::exchange(move.position_, 0);
         return *this;
     }
 

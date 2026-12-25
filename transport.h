@@ -120,7 +120,9 @@ extern const char* const kFeatureAutoSetupAdbOverWifi;
 __unsafe TransportId NextTransportId();
 
 // Abstraction for a non-blocking packet transport.
-struct Connection {
+// Marked an owner for -fsafe-cxx: its one borrow, transport_, points back at the atransport
+// that owns it, and a parameter of a type holding a borrow is refused even in trusted code.
+struct [[gsl::Owner]] Connection {
     Connection() = default;
     virtual ~Connection() = default;
 
@@ -149,7 +151,7 @@ struct Connection {
         return false;
     }
 
-    std::string Serial() const;
+    __unsafe std::string Serial() const;
 
     atransport* transport_ = nullptr;
 
@@ -255,16 +257,18 @@ class ConnectionWaitable {
     // atransport, or the specified timeout has elapsed. Can be called from any
     // thread.
     //
-    // Returns true if the CNXN packet was received in a timely fashion, false
-    // otherwise.
-    bool WaitForConnection(std::chrono::milliseconds timeout);
+    // Returns the transport's state as it was when the connection was
+    // established if the CNXN packet was received in a timely fashion, nullopt
+    // otherwise. The transport itself may be gone by the time the wait returns.
+    std::optional<ConnectionState> WaitForConnection(std::chrono::milliseconds timeout);
 
     // Can be called from any thread when the connection stops being pending.
     // Only the first invocation will be acknowledged, the rest will be no-ops.
-    void SetConnectionEstablished(bool success);
+    void SetConnectionEstablished(bool success, ConnectionState state = kCsAny);
 
   private:
     bool connection_established_ GUARDED_BY(mutex_) = false;
+    ConnectionState state_ GUARDED_BY(mutex_) = kCsAny;
     bool connection_established_ready_ GUARDED_BY(mutex_) = false;
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -519,7 +523,8 @@ bool transport_server_owns_device(std::string_view dev_path, std::string_view se
  */
 atransport* acquire_one_transport(TransportType type, const char* transport_name,
                                   TransportId transport_id, bool* is_ambiguous,
-                                  std::string* error_out, bool accept_any_state = false);
+                                  std::string* error_out, bool accept_any_state = false,
+                                  ConnectionState* state_out = nullptr);
 void kick_transport(atransport* t, bool reset = false);
 void update_transports();
 

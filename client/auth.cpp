@@ -486,22 +486,33 @@ void send_auth_response(const char* token, size_t token_size, atransport* t) {
 }
 
 void adb_auth_tls_handshake(atransport* t) {
-    std::thread([t]() {
-        std::shared_ptr<RSA> key = t->Key();
-        if (key == nullptr) {
-            // Can happen if !auth_required
-            DLOG(AUTH) << "t->auth_key not set before handshake";
-            key = t->NextKey();
-            CHECK(key);
-        }
+    // Runs on the fdevent thread. The handshake thread must not touch |t|: the fdevent thread
+    // may delete it meanwhile (a kick, then transport_destroy). It gets the key, the connection
+    // (kept alive by the shared_ptr) and the transport's id instead.
+    std::shared_ptr<RSA> key = t->Key();
+    if (key == nullptr) {
+        // Can happen if !auth_required
+        DLOG(AUTH) << "t->auth_key not set before handshake";
+        key = t->NextKey();
+        CHECK(key);
+    }
+    std::shared_ptr<Connection> connection = t->connection();
+    TransportId id = t->id;
 
+    std::thread([key, connection, id]() {
         DLOG(AUTH) << "Attempting to TLS handshake";
-        bool success = t->connection()->DoTlsHandshake(key.get());
+        bool success = connection->DoTlsHandshake(key.get());
         if (success) {
             DLOG(AUTH) << "Handshake succeeded. Waiting for CNXN packet...";
         } else {
             DLOG(AUTH) << "Handshake failed. Kicking transport";
-            t->Kick();
+            // Look the transport up on the fdevent thread, where it cannot be deleted under us.
+            fdevent_run_on_looper([id]() {
+                std::string error;
+                atransport* t = acquire_one_transport(kTransportAny, nullptr, id, nullptr, &error,
+                                                      true);
+                if (t) t->Kick();
+            });
         }
     }).detach();
 }

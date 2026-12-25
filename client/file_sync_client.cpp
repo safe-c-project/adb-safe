@@ -84,7 +84,7 @@ __unsafe static std::string from_c(const char* s) {
     return s;
 }
 
-__unsafe static std::vector<std::string> from_c(const std::vector<const char*>& v) {
+__unsafe static std::vector<std::string> from_c(std::span<const char* const> v) {
     return std::vector<std::string>(v.begin(), v.end());
 }
 
@@ -1631,7 +1631,7 @@ static bool copy_local_dir_remote(SyncConnection& sc, std::string lpath, std::st
     return success;
 }
 
-bool do_sync_push(const std::vector<const char*>& srcs_in, const char* dst_in, bool sync,
+bool do_sync_push(std::span<const char* const> srcs_in, const char* dst_in, bool sync,
                   CompressionType compression, bool dry_run, bool quiet) {
     SyncConnection sc;
     if (!sc.IsValid()) return false;
@@ -1851,7 +1851,7 @@ static bool copy_remote_dir_local(SyncConnection& sc, std::string rpath, std::st
     return true;
 }
 
-bool do_sync_pull(const std::vector<const char*>& srcs_in, const char* dst_in, bool copy_attrs,
+bool do_sync_pull(std::span<const char* const> srcs_in, const char* dst_in, bool copy_attrs,
                   CompressionType compression, const char* name_in, bool quiet) {
     SyncConnection sc;
     if (!sc.IsValid()) return false;

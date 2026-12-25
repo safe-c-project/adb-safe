@@ -1,15 +1,103 @@
-# sockets.cpp under -fsafe-cxx
+# Safe C++ port of adb
 
-Port of `sockets.cpp` (HEAD 451297c) so it passes the Safe C++ checker, done to find bugs.
-Original line numbers below are from 451297c; "port:" lines are from this branch.
+Five files of adb (upstream 451297c) rewritten so they compile with no errors under the Safe C++
+checker (`-fsafe-cxx`), done to find bugs. Branch `safe-cxx-all`: first the plain bug fixes, each a
+minimal upstream-ready change against the original code, then the five port commits, then this file.
+Original line numbers below are from 451297c.
 
-## Counts
+## Counts (current compiler)
+
+Errors are those located in the file itself, from `-fsyntax-only -fsafe-cxx -isystem safe-cxx-std`
+with the file's compile_commands.json flags (`adb-wt/check.sh`). `__unsafe` counts are declaration
+lines (`adb-wt/unsafe_count.sh`).
+
+| File | Errors at 451297c | Errors at the port | `__unsafe` functions | `__unsafe` classes | `__unsafe { }` blocks |
+|---|---|---|---|---|---|
+| sockets.cpp | 157 | 0 | 21 | 1 | 1 |
+| transport.cpp (+ transport.h) | 469 | 0 | 90 (+ 20 in transport.h) | 5 (+ 1) | 0 |
+| adb.cpp | 188 | 0 | 30 | 3 | 0 |
+| client/file_sync_client.cpp (+ file_sync_wire.h) | 295 | 0 (0) | 30 | 2 | 0 |
+| pairing_connection.cpp (+ pairing_header.h) | 219 | 0 (0) | 25 | 3 | 0 |
+
+Every fix commit and every port commit compiles each file it touches with plain clang
+(`adb-wt/percommit.sh`). Full `ninja adb` fails before and after in unrelated crypto files
+(Homebrew openssl headers shadow boringssl). Differential tests at the tip: adb_core_difftest 0 diffs
+(a planted mutation: 44), file_sync_wire_difftest 0 diffs, pairing_header_difftest 0 diffs.
+
+## Bugs
+
+S1-S3 are sockets.cpp findings 1-3 and S4 its Block aside; FS1-FS4 are file_sync_client.cpp
+findings R1-R4. Every fix compiles with plain clang and depends on nothing in the port.
+
+| Id | File | Bug | Upstream-ready fix |
+|---|---|---|---|
+| S1 | sockets.cpp | `vsock:` alone reads past the service string | 1a66a575 |
+| S2 | sockets.cpp | remote_socket_close logs through a freed peer | 6f0371c0 |
+| S3 | sockets.cpp | bytes after a smart socket request corrupt the service name | d2e99ab4 |
+| S4 | types.h | Block move assignment copies size into position | 043f6467 |
+| R1 | transport.cpp | TLS handshake starts a read thread after Stop(): std::terminate | 920bd077 |
+| R2 | client/auth.cpp, transport.cpp | host handshake thread uses a raw atransport*; no host handshake timeout | 40baa313, 542eac0f |
+| R3 | transport.cpp | adb disconnect during a TCP reconnect is lost | a1121af5 |
+| R4 | transport.cpp, services.cpp | acquire_one_transport and wait-for read a transport after unlock | d7d5d79b |
+| R5 | transport.cpp | register_socket_transport reads the transport after the wait | 39335cb7 |
+| R6 | transport.h | max_payload / protocol_version data race | efe5a874 |
+| R7 | transport.cpp | `-s product:` matching reads past the target | e6df750f |
+| R8 | transport.cpp | transport whose Start() fails stays in pending_list | 7ac3cdbf (Linux USB part not fixed) |
+| A1 | adb.cpp | A_OPEN reverse check: strlen past a payload with no NUL, null deref on empty | 454c5513 |
+| A2 | adb.cpp | A_OKAY with a bad payload size leaks the packet | 9d564e6f |
+| A3 | adb.cpp | forward/killforward with no device fails with an empty message | 7341d5bc |
+| FS1 | file_sync_client.cpp | unbounded failure-reason length from the device | 6a852c40 |
+| FS2 | file_sync_client.cpp | empty push/pull destination becomes `/` | 0e192233 |
+| FS3 | file_sync_client.cpp | empty directory entry name makes pull recurse forever | d9e4768d |
+| FS4 | compression_utils.h | truncated brotli / LZ4 stream hangs a pull | 70e569c4, 6ed365a8 |
+| P1 | pairing_connection.cpp | destructor closes the fd the worker still uses | 2fe59ad8 |
+| P2 | pairing_connection.cpp | SSL_shutdown writes to a closed fd number | 70c35a96 |
+| P3 | pairing_connection.cpp | refused second Start() closes the running fd | 605aaa88 |
+| P4 | pairing_connection.cpp | PeerInfo without a NUL read past its end | a8b5443e |
+| P5 | pairing_connection.cpp | absl LOG replaces libbase LOG (this build only) | 4015406f (build fix, not for upstream) |
+| P6 | pairing_connection.cpp | misaligned 32-bit load of the payload size | ffbda882 |
+| P7 | pairing_connection.cpp | header type compared by its first byte (big-endian) | ce686b37 |
+| P8 | client/adb_wifi.cpp | result waiter notified after it may be destroyed | 6b4631e2 |
+
+Repros next to the check scripts in `adb-wt/`: `sockets_parse_repro.sh` (S1: hardened libc++ trap
+before, pass after), `qual_match_repro.sh` (R7: ASan heap-buffer-overflow before, clean after),
+`adb_core_open_repro.cpp` (A1), `pairing_lifecycle_repro.cpp` via `run_pairing_repro.sh` (P1, P2,
+P4: 3 of 7 checks fail before, 0 after, clean under TSan at the tip). The rest are by reading or by
+standalone models, as each finding says.
+
+## Rule gaps and false positives that still stand
+
+Ranked by the errors each caused in these five files at 451297c (or in the port, where noted).
+
+| Gap | Errors | Where |
+|---|---|---|
+| Monitor rule on atransport fields that only the main thread touches (transport F1) | 98 field reads + 35 methods | transport.cpp, adb.cpp |
+| Calls through C function pointers that may free the caller, handled by contract (sockets 9) | 24 | sockets.cpp, transport.cpp, adb.cpp |
+| A POSIX struct's implicit members checked against the library list (`struct stat st;`, file_sync G1) | 20 | file_sync_client.cpp |
+| Fields without defaults that every path sets (file_sync F5, pairing F1) | 24 + 15 constructor | file_sync_client.cpp, pairing_connection.cpp, transport.cpp |
+| Results assumed to borrow every argument; non-const members of trusted objects assumed to keep every argument (sockets 8, transport G3, file_sync F2, pairing G1) | about 13 overlap + several drop-check errors | all five |
+| Changing an object shared through std::shared_ptr when the object synchronizes itself (transport F8) | 12 | transport.cpp |
+| Declaration-level rules not waived in `__unsafe` code: a parameter whose type holds a borrow, a comparison operator over a struct holding a pointer, a C variadic, a monitor field or pointer parameter, `Block()` (sockets 6, transport G2, file_sync G2, and new with this compiler) | 6 in the port after the compiler update | transport.cpp, file_sync_client.cpp |
+| An `__unsafe` free function may not return a fresh pointer; a static member of a `class __unsafe` may (sockets 12) | forces trusted classes | sockets.cpp, pairing_connection.cpp |
+| A checked class cannot hold a trusted object, even `[[gsl::Owner]]` (pairing G2) | forces uintptr_t round trips | pairing_connection.cpp |
+| No way to say a trusted spawn site sends these arguments to another thread (transport G4, pairing G3) | 0 errors: the bugs it would catch (R2-R6, P8) are invisible | transport.cpp, pairing_connection.cpp |
+| Writing CharT() to a string's terminator (sockets 3) | 1 | sockets.cpp |
+
+No longer standing with the current compiler: transport G1 (condition variable waits in a
+`class __unsafe`; the port's two remaining errors went away). Sockets 5 (an error inside a header
+template hides the rest of the calling function) was not re-probed.
+
+## sockets.cpp
+
+Port 64dd24aa. Original line numbers below are from 451297c; "port:" lines are from the port.
+
+### Counts
 
 | | |
 |---|---|
-| checker errors located in sockets.cpp, before | 152 |
+| checker errors located in sockets.cpp, before | 157 (current compiler) |
 | checker errors located in sockets.cpp, after | 0 |
-| `__unsafe` functions | 20 (8 of them static members of one `class __unsafe SocketRegistry`) |
+| `__unsafe` functions | 21 declaration lines (8 of them static members of one `class __unsafe SocketRegistry`) |
 | `__unsafe { }` blocks | 1 |
 | plain clang build of `sockets.cpp.o` | builds |
 | full `ninja adb` | fails, before and after, in unrelated crypto files (`android_pubkey.cpp`, `x509_generator.cpp`, `key.cpp`: brew openssl headers shadow boringssl) |
@@ -18,7 +106,7 @@ Original line numbers below are from 451297c; "port:" lines are from this branch
 
 Measured with `-fsyntax-only -fsafe-cxx` plus `-isystem safe-cxx-std`, errors whose location is in sockets.cpp.
 
-## __unsafe sites (port lines)
+### __unsafe sites (port lines)
 
 | Line | What | Why |
 |---|---|---|
@@ -37,9 +125,9 @@ service parser became static helpers, `unhex` takes a `string_view`, `ConsumePre
 `ParseUint(&id, sv, &sv)` became value-returning helpers, `memcpy` became an index loop, `std::vector`
 of raw pointers moved into the trusted class, the `std::recursive_mutex` was dropped (finding 4).
 
-## Findings
+### Findings
 
-### 1. REAL BUG: `vsock:` alone reads past the end of the service string (sockets.cpp:753, fixed in f295a06)
+#### 1. REAL BUG: `vsock:` alone reads past the end of the service string (sockets.cpp:753; fix 1a66a575)
 In `parse_host_service`, the `vsock:` branch consumes up to and including the colon but, unlike the
 `tcp:` branch above it, does not check for an empty rest before `command[0] == '['`. Trigger: a local
 client sends `0012host-serial:vsock:` to the adb server; `smart_socket_enqueue` strips `host-serial:`
@@ -48,30 +136,30 @@ build it reads the `std::string` terminator and returns false (the differential 
 results); with hardened libc++ it traps (verified with a standalone copy: SIGTRAP) and kills the server.
 The checker does not refuse this: `string_view::operator[]` is left to hardened libc++ by design.
 
-### 2. REAL BUG: `remote_socket_close` logs through a freed peer (sockets.cpp:558-560, fixed in f295a06)
+#### 2. REAL BUG: `remote_socket_close` logs through a freed peer (sockets.cpp:558-560; fix 6f0371c0)
 After `s->peer->close(s->peer)` frees the peer, `s->peer` is not cleared, and the next `DLOG` reads
 `s->peer->fd`. Most callers clear `rs->peer` before calling close, but `jdwp_socket_enqueue`
 (daemon/jdwp_service.cpp:404) does not: on a device with SOCKETS tracing on, the host opens the
 `jdwp` service and writes one byte; A_WRTE -> `jdwp_socket_enqueue` -> `remote_socket_close(rs)` ->
 `jdwp_socket_close` deletes the jdwp socket -> the DLOG reads its `fd`. Use after free, gated on trace.
 
-### 3. REAL BUG (logic, not memory): bytes after a smart-socket request corrupt the service name (sockets.cpp:844-849)
+#### 3. REAL BUG (logic, not memory): bytes after a smart-socket request corrupt the service name (sockets.cpp:844-849; fix d2e99ab4)
 The request is `len` bytes after the 4-byte length, but `service` is `substr(4)`, not `substr(4, len)`.
 If the client's request and further bytes arrive in one read (`000chost:versionX`), byte `len + 4` is
 overwritten with NUL and `service` becomes `"version\0"`, which matches nothing: the client gets
 "unknown host service", and any bytes meant for the connected stream are dropped with
-`smart_socket_data`. Real clients wait for OKAY, so it is not hit in practice. Not fixed (port keeps
-behavior). The checker's refusal at 844 (`s[size()] = 0`) is itself a false positive: writing `CharT()`
+`smart_socket_data`. Real clients wait for OKAY, so it is not hit in practice. Fixed in d2e99ab4 and the
+port: the service is `substr(4, len)`. The checker's refusal at 844 (`s[size()] = 0`) is itself a false positive: writing `CharT()`
 to the terminator is defined.
 
-### 4. FALSE POSITIVE: `std::recursive_mutex` around the socket lists (sockets.cpp:48, 65, 80, 93, 104, 361)
+#### 4. FALSE POSITIVE: `std::recursive_mutex` around the socket lists (sockets.cpp:48, 65, 80, 93, 104, 361)
 No race: every caller runs on the fdevent looper. `handle_packet` and `handle_offline` (which calls
 `close_all_sockets`) are posted with `fdevent_run_on_looper` (transport.cpp:1221, 1228) or reached
 from host requests on the looper, listeners are fdevent callbacks, and `fdevent_create/add/del`
 already `CheckLooperThread()` on these paths. The lock only served re-entry
 (`close_all_sockets` -> `close` -> `remove_socket`). The port drops it.
 
-### 5. RULE GAP: an error inside a header template hides the whole calling function (sockets.cpp:700)
+#### 5. RULE GAP: an error inside a header template hides the whole calling function (sockets.cpp:700)
 `CHECK_EQ(serial.data() + serial.size(), command.data())` instantiates libbase's
 `MakeEagerEvaluator<const char*, const char*>`, which the checker refuses inside the header. After that,
 nothing in `parse_host_service` is reported: not this pointer arithmetic, not the lambdas capturing
@@ -80,25 +168,25 @@ arithmetic after such a `CHECK_EQ` is silent; the same line in another function 
 per-file gate that ignores header errors undercounts; the port surfaced 6 such errors (4 lambda, 2 view-through-pointer) once the
 `CHECK_EQ` was gone.
 
-### 6. RULE GAP: the monitor-field rule ignores `__unsafe` (CHECK_LOOPER_THREAD in the port)
+#### 6. RULE GAP: the monitor-field rule ignores `__unsafe` (CHECK_LOOPER_THREAD in the port)
 `CHECK_LOOPER_THREAD()` reads `fdevent_get_ambient()->looper_thread_id_`; the checker refuses it as
 "a monitor field of another instance" even inside an `__unsafe` member of a `class __unsafe` and
 inside an `__unsafe { }` block (SemaSafeCXX.cpp VisitMemberExpr near line 7434 does not consult the
 unsafe context). The port could not assert looper confinement and documents it instead.
 
-### 7. FALSE POSITIVE: `service` "points into s, which a later call may free" (sockets.cpp:810, 884-913)
+#### 7. FALSE POSITIVE: `service` "points into s, which a later call may free" (sockets.cpp:810, 884-913)
 `service` views `s->smart_socket_data`, and `handle_host_request(..., s)` gets `s` mutable. It only
 sets `s->transport` (adb.cpp:1350, 1609) and never frees `s` or touches `smart_socket_data`; `s` is
 freed only by the later `s->close(s)`, after which `service` is not read. Needs interprocedural
 knowledge; the port copies `service` and `serial` into `std::string` first.
 
-### 8. RULE GAP: unannotated results assumed to borrow every argument (port: `host_service_to_socket`)
+#### 8. RULE GAP: unannotated results assumed to borrow every argument (port: `host_service_to_socket`)
 `s2 = host_service_to_socket(service, serial, id)` was refused as "s2 points into s" because the
 views point into `s`, and `s` is closed before `s2->ready(s2)`. The function returns a new socket, not
 a view of its arguments. The port passes owned copies; a `[[clang::lifetimebound]]`-free declaration
 could mean "borrows nothing" for a pointer to a class type, or the rule could ask for an annotation.
 
-### 9. FALSE POSITIVE: callbacks that may free `s` (17 calls through function pointers)
+#### 9. FALSE POSITIVE: callbacks that may free `s` (17 calls through function pointers)
 The hazard is real in shape (`s->peer->enqueue()` may close and free `s`), but the code handles it by
 contract: a negative return means "you were closed", and `local_socket_flush_outgoing` saves `id`
 and `fd` before the call and returns at once on `r < 0`. Every enqueue that frees its caller
@@ -106,40 +194,39 @@ and `fd` before the call and returns at once on `r < 0`. Every enqueue that free
 Latent wart: `remote_socket_enqueue` returns -1 for an oversize payload without closing anyone; it is
 unreachable since reads are capped at `get_max_payload() <= MAX_PAYLOAD`.
 
-### 10. FALSE POSITIVE: `close_all_sockets` modifies the list while iterating (sockets.cpp:105-110)
+#### 10. FALSE POSITIVE: `close_all_sockets` modifies the list while iterating (sockets.cpp:105-110)
 The range-for iterator is invalidated by `s->close(s)`, but `goto restart` leaves the loop before it
 is advanced. It terminates because every local socket's close takes it off the live list
 (`local_socket_close` always calls `remove_socket`, so do ServiceSocket and jdwp). Sockets moved to the
 closing list keep a `transport` that may be freed after `handle_offline`, but their `peer` is null, so
 `local_socket_flush_incoming` never reads it and FDE_READ (which would call `get_max_payload`) is off.
 
-### 11. FALSE POSITIVE: Block's implicit constructor leaves `data_` null (sockets.cpp:185)
+#### 11. FALSE POSITIVE: Block's implicit constructor leaves `data_` null (sockets.cpp:185)
 `Block` treats a null `data_` as empty and `resize()` allocates when it is null. The port constructs
 `Block(max_payload)` directly, which does the same allocation.
 
-### 12. RULE GAP (minor): an `__unsafe` free function may not return a fresh mutable pointer
+#### 12. RULE GAP (minor): an `__unsafe` free function may not return a fresh mutable pointer
 `__unsafe static asocket* make()` is refused ("returns a pointer without saying what it borrows")
 while the same function as a static member of a `class __unsafe` is accepted. The trusted class was
 needed only for that.
 
 Aside, outside sockets.cpp: `Block::operator=(Block&&)` (types.h:62) does
 `position_ = std::exchange(move.size_, 0)`, a typo for `move.position_`. The source keeps a stale
-position. Latent: the only move into a payload (apacket_reader.cpp:56) requires `position() == 0`.
+position. Latent: the only move into a payload (apacket_reader.cpp:56) requires `position() == 0`. Fix 043f6467.
 
 ## transport.cpp
 
-Branch `safe-cxx-transport`: port in ae1c6d3a, fixes in 4c8bc910. Original line numbers are from
-451297c; "port:" lines are from this branch.
+Port e888abb0. Original line numbers are from 451297c; "port:" lines are from the port.
 
 ### Counts
 
 | | |
 |---|---|
-| checker errors located in transport.cpp, before | 447 |
-| checker errors located in transport.cpp, after | 2 (rule gap G1) |
-| checker errors located in transport.h, before / after | 68 / 37 (not a goal; feature-name globals, Connection fields) |
+| checker errors located in transport.cpp, before | 469 (current compiler) |
+| checker errors located in transport.cpp, after | 0 (the two G1 errors went away with the compiler; it added 5 new refusals, rewritten as G6 says) |
+| checker errors located in transport.h, before / after | 68 / 38 (not a goal; feature-name globals, Connection fields) |
 | `__unsafe` classes | 5: `TransportRegistry`, `ReconnectHandler`, `DeviceTrackers`, `ConnectionOf`, `OneDevice` (plus `BlockingConnectionAdapter` in transport.h) |
-| `__unsafe` functions | 84 (83 in the host build). Most are one-line forwarders: registry 17, ConnectionOf 12, DeviceTrackers 9, ReconnectHandler 8, BlockingConnectionAdapter 8, others 30 |
+| `__unsafe` functions | 90 declaration lines in transport.cpp, 20 in transport.h. Most are one-line forwarders (registry, ConnectionOf, DeviceTrackers, ReconnectHandler, BlockingConnectionAdapter) |
 | `__unsafe { }` blocks | 0 |
 | plain clang build of transport.cpp.o, sockets.cpp.o, adb.cpp.o, transport_fd.cpp.o, client/auth.cpp.o, usb_libusb.cpp.o, transport_emulator.cpp.o, services.cpp.o | builds |
 | sockets.cpp under the checker | still 0 |
@@ -177,7 +264,7 @@ printed a pointer (`%p`, `<< this`) print the transport id or nothing.
 
 ### Findings
 
-#### R1. REAL BUG: a TLS handshake can start a read thread after Stop(), and the server aborts (transport.cpp:380-388, 409-445; fixed in 4c8bc910)
+#### R1. REAL BUG: a TLS handshake can start a read thread after Stop(), and the server aborts (transport.cpp:380-388, 409-445; fix 920bd077)
 The device sends A_STLS; the read thread posts it and returns (371-374); the main thread's
 handle_packet spawns the handshake thread H (client/auth.cpp:488, daemon/auth.cpp:418). If the main
 thread kicks the transport (`adb disconnect`, `kick_all_tcp_tls_transports`) before H takes the
@@ -187,7 +274,7 @@ no read thread to join, fails the handshake on the closed fd, and `StartReadThre
 `~BlockingConnectionAdapter` destroys a joinable `std::thread`: `std::terminate`. The window is
 H's start-up, so it is narrow. Fix: DoTlsHandshake returns false once stopped.
 
-#### R2. REAL BUG (not fixed, outside transport.cpp): the host handshake thread uses a raw atransport* and holds the adapter lock with no timeout (client/auth.cpp:487-505)
+#### R2. REAL BUG (outside transport.cpp; fixes 40baa313, 542eac0f): the host handshake thread uses a raw atransport* and holds the adapter lock with no timeout (client/auth.cpp:487-505)
 H captures `t` raw. When the handshake fails, H calls `t->Kick()` after DoTlsHandshake has released
 the lock; a main-thread Kick() blocked on that lock now proceeds, posts HandleError, and the looper
 runs handle_offline, transport_destroy (kicked) and fdevent_unregister_transport, which deletes `t`
@@ -195,9 +282,11 @@ while H reads `t->kicked_`. The daemon side already moved this onto the looper (
 Separately, the host sets no handshake timeout (the daemon sets 3 s, transport.cpp:587-595), and H
 holds the adapter mutex for the whole handshake: a peer reached by `adb connect` that sends STLS and
 then stalls makes any Kick()/Stop() on it block the main thread, which holds `transport_lock` in
-kick_transport, so the whole server stops.
+kick_transport, so the whole server stops. Fixes: the handshake thread gets the key, the
+connection and the transport id, and posts the kick back to the looper, which looks the transport
+up by id (40baa313); the host sets adbd's 3 s handshake timeouts (542eac0f).
 
-#### R3. REAL BUG: `adb disconnect` during a TCP reconnect is lost (transport.cpp:252-276, 1126-1131; fixed in 4c8bc910)
+#### R3. REAL BUG: `adb disconnect` during a TCP reconnect is lost (transport.cpp:252-276, 1126-1131; fix a1121af5)
 The reconnect thread takes an attempt off the queue and runs `Reconnect()` (a blocking connect),
 unlocked. A main-thread `kick_transport` meanwhile sets `kicked_` and stops the new, not yet
 started, connection, which does nothing; `CheckForKicked` scans only the queue. `Reconnect()` returns
@@ -206,37 +295,38 @@ Success, `register_transport` starts the connection, and the device is back. Eve
 connection fails by itself. Fix: fdevent_register_transport (host) removes a kicked transport
 instead of starting it; Kick and register both run on the looper, so no kick slips between.
 
-#### R4. REAL BUG: use after free in acquire_one_transport and wait-for (transport.cpp:1042-1047; services.cpp:212-237; acquire part fixed in 4c8bc910)
+#### R4. REAL BUG: use after free in acquire_one_transport and wait-for (transport.cpp:1042-1047; services.cpp:212-237; fix d7d5d79b)
 acquire_one_transport releases `transport_lock` and then reads `result->GetConnectionState()`.
 The `wait-for-*` service runs it on its own thread every 100 ms and then reads `t` again. If the
 main thread unregisters and deletes that transport in between (USB unplug, kick, failed reconnect),
-both reads are of freed memory. The port reads the state under the lock; services.cpp still
-dereferences the returned pointer off the looper (it should get a TransportId or the state).
+both reads are of freed memory. Fix: the state is read under the lock and handed to wait-for
+through a new optional `state_out` parameter.
 
-#### R5. REAL BUG (not fixed): register_socket_transport reads the transport after the waitable says it may be gone (transport.cpp:1626-1634)
+#### R5. REAL BUG (fix 39335cb7): register_socket_transport reads the transport after the waitable says it may be gone (transport.cpp:1626-1634)
 The ConnectionWaitable is a `shared_ptr` so the transport may be destroyed while `adb connect`'s
 thread waits (transport.h:230-232). Yet after a successful wait the thread reads
 `t->GetConnectionState()`. Trigger: CNXN arrives (handle_online sets the waitable), and before the
 connect thread runs, the looper handles another client's `adb disconnect <serial>`: Kick, Stop,
 HandleError, transport_destroy (kicked), unregister, delete. The connect thread then reads freed
-memory. Fix needs the waitable to carry the unauthorized state.
+memory. Fix: the waitable records the state when the connection is established (both callers
+set the state first) and WaitForConnection returns it.
 
-#### R6. REAL BUG (data race): max_payload and protocol_version (transport.cpp:1234-1249, 1787; fixed in 4c8bc910)
+#### R6. REAL BUG (data race): max_payload and protocol_version (transport.cpp:1234-1249, 1787; fix efe5a874)
 check_header runs on the read thread for every packet and reads `max_payload`; update_version
 writes it on the looper when CNXN is handled, while the read thread is already reading the next
 header. Plain `size_t`/`int`: undefined behavior, harmless on current hardware. Now `std::atomic`.
 The baseline did flag these getters, but only through the monitor rule; after the port nothing
 would, see G4.
 
-#### R7. REAL BUG: `-s product:` / `device:` matching reads past the target string (transport.cpp:923-944; fixed by the port)
+#### R7. REAL BUG: `-s product:` / `device:` matching reads past the target string (transport.cpp:923-944; fix e6df750f)
 qual_match walks `to_test.c_str()` in step with the device's string. parse_banner keeps NUL bytes
 (adb.cpp:357-374, `Split`), so a device whose banner has `ro.product.name=x\0AAAA...` matches the
 terminator of `"product:x"` and keeps reading past it; `model:` is safe because NUL is sanitized to
-`_`. By code reading; two ASan attempts stayed inside the string's capacity slack and did not
-fire. The port compares string views of known length; without NULs it agrees with the original on
+`_`. Reproduced (`adb-wt/qual_match_repro.sh`): with a heap target of exactly 48 bytes ASan reports a
+heap-buffer-overflow before e6df750f and nothing after. The fix stops at the target's end; the port compares string views of known length; without NULs it agrees with the original on
 2M random inputs.
 
-#### R8. REAL BUG (minor, leaks): transports dropped without delete (transport.cpp:1714-1719, 830-831)
+#### R8. REAL BUG (minor, leaks; Start() part fix 7ac3cdbf, Linux USB part not fixed): transports dropped without delete (transport.cpp:1714-1719, 830-831)
 unregister_usb_transport (Linux USB thread) takes a no-permission transport off the list but never
 deletes it or updates `track-devices`; if it runs before the posted registration moves the
 transport from pending to live, it finds nothing and a ghost "no permissions" device stays. And
@@ -278,10 +368,10 @@ atransport is neither copyable nor movable. The port adds a null test.
 #### F8. FALSE POSITIVE: "changing an object shared through std::shared_ptr" on Connection (12 errors)
 Each Connection synchronizes itself (the adapter under its mutex, `Close()` documented thread-safe).
 
-#### G1. RULE GAP: the condition variable rule is applied inside a `class __unsafe` (2 errors left)
+#### G1. RULE GAP (no longer standing): the condition variable rule was applied inside a `class __unsafe`
 `std::unique_lock l(m_); while (!stopped_) cv_.wait(l);` as the first statements of a method is
 accepted in a plain class and in an `__unsafe` method of a plain class, but refused in a method of a
-`class __unsafe` (10-line probe). Both remaining errors are this.
+`class __unsafe` (10-line probe). Both errors left at the first port were this; the current compiler accepts them.
 
 #### G2. RULE GAP: more rules not waived in `__unsafe` code
 Besides G1 and sockets finding 6: a lambda holding a raw pointer handed to `std::function`
@@ -304,26 +394,67 @@ another thread with these arguments" at a trusted spawn site would let the check
 Send/Sync rules to what crosses it. Also, a class with a base cannot be a monitor (G5), so a
 thread-safe interface like Connection cannot say it is Sync.
 
+#### G6. RULE GAP (new with this compiler): declaration rules not waived in `__unsafe` code
+Five new refusals in the finished port, all on declarations of trusted functions:
+`ReconnectAttempt::operator<` (a const comparison is "a comparison operator that can write"
+because the struct holds a non-const pointer), a template taking the reconnect set, and three
+parameters whose type holds a borrow: `std::shared_ptr<Connection>` (Connection's back pointer to
+its atransport) in `SetConnection` and `register_libusb_transport`, and the protobuf `Devices&`.
+Rewrites: the queue is a map keyed by `{due time, address}` with a defaulted `<=>`; the
+serializer is inlined into its only caller; Connection is marked `[[gsl::Owner]]`, which hides
+its back pointer from the borrow rules (a trust claim like `__unsafe`: atransport owns the
+connection and outlives it) and makes `Connection::Serial` an `__unsafe` method.
+
 Asides: HandleRead's false return is ignored (366), so a bad-header STLS still stops the read thread
 with no handshake started; the transport hangs until kicked. device_tracker_send's `%04x` into a
 5-byte buffer truncates the length of a device list over 64 KiB (kept as is). send_packet checks
 `t == nullptr` after dereferencing `t` (634).
 
-# file_sync_client.cpp under -fsafe-cxx
+## adb.cpp
 
-Branch `safe-cxx-file-sync`: port in 6145c115, fixes in 4d8acc1d, 588ab2f2, 2de9fd0b, 01329a42.
-Original line numbers are from 451297c; "port:" lines are from this branch. New header
-`client/file_sync_wire.h` holds the checked encode/decode of the sync protocol structs.
+Port c9129a4a. Packet headers are read by value, payloads are string_views, the forward and
+transport-selection requests have their own parsers, the init state is a small monitor, and POSIX
+calls go through trusted adapters (`adb.h` loses three declarations the port no longer needs).
 
-## Counts
+### Counts
 
 | | |
 |---|---|
-| checker errors located in file_sync_client.cpp, before | 280 |
+| checker errors located in adb.cpp, before | 188 |
+| checker errors located in adb.cpp, after | 0 |
+| `__unsafe` | 30 function declaration lines, 3 classes, 0 blocks |
+| differential test (`adb-wt/adb_core_difftest.cpp`: forward requests, transport selection, A_OKAY payload, old vs port, 1M random inputs) | 0 diffs; `-DMUTATE`: 44 forward diffs |
+
+### Findings
+
+#### A1. REAL BUG: the A_OPEN reverse check reads a payload as a C string (adb.cpp:514-525; fix 454c5513)
+`t->IsReverseConfigured(address.data())` builds a std::string with strlen over the payload, which
+need not hold a NUL (strlen runs off the end of the buffer), and an empty payload has no buffer at
+all (null dereference). A device can send either. Fix: pass the whole address. Reproduced with an
+ASan model (`adb-wt/adb_core_open_repro.cpp`): heap-buffer-overflow and SEGV before, clean after.
+
+#### A2. REAL BUG: A_OKAY with a bad payload size leaks the packet (adb.cpp:566; fix 9d564e6f)
+The error path `return`s out of handle_packet before `put_apacket(p)` at the end of the switch.
+`break` frees it. By reading.
+
+#### A3. REAL BUG: forward/killforward with no device fails with an empty message (adb.cpp:1624; fix 7341d5bc)
+The acquire lambda declared its own `std::string error`, shadowing the one the caller reports, so
+the client got `FAIL` with an empty reason. By reading.
+
+## client/file_sync_client.cpp
+
+Port 25aa8211. Original line numbers are from 451297c; "port:" lines are from the port. New header
+`client/file_sync_wire.h` holds the checked encode/decode of the sync protocol structs.
+
+### Counts
+
+| | |
+|---|---|
+| checker errors located in file_sync_client.cpp, before | 295 (current compiler) |
 | checker errors located in file_sync_client.cpp, after | 0 |
 | checker errors located in client/file_sync_wire.h (new) | 0 |
-| checker errors in other headers, before / after | 401 / 401 (compression_utils.h 130, sysdeps.h 78, file_sync_protocol.h 46, ...); none is an instantiation from this file |
-| `__unsafe` functions | 29: 20 free functions, 9 members of 2 `class __unsafe` (`SyncEncoder`, `SyncDecoder`) |
+| checker errors in other headers, before / after | 429 / 394; none is an instantiation from this file |
+| `__unsafe` functions | 30 declaration lines: free functions plus 9 members of 2 `class __unsafe` (`SyncEncoder`, `SyncDecoder`) |
 | `__unsafe { }` blocks | 0 |
 | plain clang `-fsyntax-only` of file_sync_client.cpp, same flags | builds, no warnings from the file |
 | gate check | raw pointer arithmetic planted in `sync_recv_v2` and in the `FinishLsImpl` template is reported (both instantiations) |
@@ -332,7 +463,7 @@ Original line numbers are from 451297c; "port:" lines are from this branch. New 
 The test is `adb-wt/file_sync_wire_difftest.cpp` (outside the repo):
 `clang++ -std=c++20 -O2 -I file_sync file_sync_wire_difftest.cpp -o difftest && ./difftest`.
 
-## __unsafe sites (port lines)
+### __unsafe sites (port lines)
 
 | Line | What | Why |
 |---|---|---|
@@ -356,9 +487,9 @@ to the first NUL as `strchr` did, `struct stat*` parameters became references, C
 Two behavior changes, output identical: `adb ls` prints the listing once it is complete instead of while
 it streams, and remote_build_list sorts entries after the listing (F3).
 
-## Findings
+### Findings
 
-### R1. REAL BUG: the device's failure-reason length is unbounded (file_sync_client.cpp:786-796; fixed in 4d8acc1d)
+#### R1. REAL BUG: the device's failure-reason length is unbounded (file_sync_client.cpp:786-796; fix 6a852c40)
 ReportCopyFailure does `std::vector<char> buf(msg.status.msglen + 1)` and reads `msglen` bytes. It is
 called for any header that is not DATA or DONE during a pull (1125, 1213, where the `size` field is
 taken as the length) and for ID_FAIL after a failed write (992). The only other reader of a failure
@@ -368,7 +499,7 @@ with any id and a size near 4 GiB. Effect: the host allocates it (bad_alloc ends
 (hardened libc++ traps; a plain build passes null to read, which fails with EFAULT). By code reading.
 The checker pointed at the line (`&buf[0]`, a raw buffer); the missing bound was found while rewriting it.
 
-### R2. REAL BUG: an empty push/pull destination becomes `/` (file_sync_client.cpp:68-75, 1355, 1629; fixed in 588ab2f2)
+#### R2. REAL BUG: an empty push/pull destination becomes `/` (file_sync_client.cpp:68-75, 1355, 1629; fix 0e192233)
 `adb push dir ""` or `adb pull /sdcard/dir ""` (an unset shell variable is enough) reaches
 ensure_trailing_separators with an empty string, and `back()` on it is undefined. In a plain build it
 reads the short-string size byte (0), so the path gets a `/` and becomes `/`: push copies into the
@@ -378,7 +509,7 @@ standalone copy of ensure_trailing_separators: plain -O0 and -O2 give `'/'`, har
 empty `dst`. The checker refused `dst[dst_len - 1]` (raw pointer indexing), which is what made me ask
 about an empty `dst`; it does not refuse `std::string::back()`, which is left to hardened libc++.
 
-### R3. REAL BUG: an empty directory entry name makes pull recurse forever (file_sync_client.cpp:544-562, 1558-1577; fixed in 2de9fd0b)
+#### R3. REAL BUG: an empty directory entry name makes pull recurse forever (file_sync_client.cpp:544-562, 1558-1577; fix d9e4768d)
 The traversal check rejects names with `/` but accepts `namelen == 0` and names that start with NUL.
 remote_build_list then builds a copyinfo whose paths are the parent's own; as a directory it goes on
 `dirlist` and the recursion lists the same directory again, without end, until the stack runs out. The
@@ -386,63 +517,66 @@ code says it defends against a compromised device here (551-554); this is a way 
 denial of service. By code reading. The checker refused `buf[len] = 0` and `strchr` (C array, unlisted
 function); the case showed up while writing `sync_wire::dent_name`.
 
-### R4. REAL BUG: a compressed pull cut short before ID_DONE hangs (file_sync_client.cpp:1199-1263; brotli case fixed in 01329a42)
+#### R4. REAL BUG: a compressed pull cut short before ID_DONE hangs (file_sync_client.cpp:1199-1263; fixes 70e569c4, 6ed365a8)
 After ID_DONE, sync_recv_v2 calls `Decode` until Done. With a truncated stream the brotli decoder
 returns NeedInput: the loop reads another header and the host waits forever, since the device is waiting
 for the next request (a second ID_DONE would abort in `Decoder::Finish`). The LZ4 decoder returns
 MoreOutput with no output forever, a busy loop. Zstd stops itself after 15 calls ("no progress") and
 errors. Reproduced with the real decoders (scratch `truncated.cpp`: encode 200 KB, feed half, Finish,
-then Decode): brotli NeedInput, lz4 1000000 empty MoreOutput results, zstd Error. Not fixed for LZ4: the
-fix belongs in compression_utils.h (`LZ4Decoder::Decode`: finished, input empty, not done and no
-output is an Error), which this port does not touch. Not pointed at by the checker: found reviewing the
+then Decode): brotli NeedInput, lz4 1000000 empty MoreOutput results, zstd Error. Fixed in compression_utils.h for both: once finished with no input left, the
+brotli decoder returns Error (70e569c4) and so does an LZ4 frame that is not done and gives no
+output (6ed365a8). Same test: Error after both. That also covers adbd's push loop. The port
+also fails the pull in `sync_recv_v2`. Not pointed at by the checker: found reviewing the
 decode loop the port moved behind `SyncDecoder`.
 
-### F1. FALSE POSITIVE: `ReportDeferredCopyFailure` "may change memory a borrow points into" (801-803)
+#### F1. FALSE POSITIVE: `ReportDeferredCopyFailure` "may change memory a borrow points into" (801-803)
 `from`/`to` are references into the deque and `Error()` is a non-const member, but Error only prints.
 The port moves the entry out and pops it first.
 
-### F2. FALSE POSITIVE: codecs "point into" the Block they are given (663-725, 1172-1228)
+#### F2. FALSE POSITIVE: codecs "point into" the Block they are given (663-725, 1172-1228)
 `encoder->Encode(&output)` and `decoder->Append(std::move(block))` were refused under the worst-case
 rule for non-const reference arguments (T11): the encoder may keep a borrow of `output`, the decoder of
 `block`, so destroying them first fails the drop check. Neither keeps one. The trusted wrappers read
 into and own the Blocks.
 
-### F3. FALSE POSITIVE: the ls callback (532-573, 1558-1579)
+#### F3. FALSE POSITIVE: the ls callback (532-573, 1558-1579)
 A `std::function` holding a borrowing lambda was refused, then a `[[clang::noescape]]` template
 callback was refused for capturing a mutable reference, and capturing `sc` overlapped the `sc` passed
 to `sync_ls`. The callback runs during the call only. The port collects entries into a vector.
 
-### F4. FALSE POSITIVE: `features_` borrows (233-250, 961)
+#### F4. FALSE POSITIVE: `features_` borrows (233-250, 961)
 It points into adb_get_feature_set's function-local static, which is `[[clang::no_destroy]]`. The port
 reads the bools once in `query_features`.
 
-### F5. FALSE POSITIVE (latent): fields with no default (17 + 13 errors)
+#### F5. FALSE POSITIVE (latent): fields with no default (17 + 13 errors)
 `TransferLedger::expect_multiple_files` is not set by `Reset()`, but every path sets it
 (SetExpectedTotalBytes or ComputeExpectedTotalBytes) before ReportProgress reads it, and the
 `have_*` bools are read only once the connection is valid. Defaults added.
 
-### G1. RULE GAP: a C struct's implicit members are checked against the library list under its name
+#### G1. RULE GAP: a C struct's implicit members are checked against the library list under its name
 `struct stat st;` and `st = {};` are refused as "'stat' is not on the Safe C++ library list" (19 + 1
 errors); `struct stat st{};` is accepted. A 4-line probe reproduces it. Default-initializing a POSIX
 struct should be accepted as value-initializing is, or refused with a message about initialization.
 
-### G2. RULE GAP: rules not waived in `__unsafe` code (transport G2 again)
+#### G2. RULE GAP: rules not waived in `__unsafe` code (transport G2 again)
 A C variadic function is refused even when `__unsafe`, so `Error(fmt, ...)` and friends became a
 variadic template over StringPrintf, which loses `-Wformat` checking of 68 call sites (a static_assert
 keeps the argument types to numbers and C strings). `Block()` inside an `__unsafe` member is refused
 ("leaves non-null member data_ empty"; Block treats null as empty, sockets F11); the port writes `Block(0)`.
 
-### G3. COVERAGE NOTE: what the checker did not see
+#### G4. RULE GAP (new with this compiler): a parameter whose type holds a borrow, refused in `__unsafe`
+`do_sync_push`/`do_sync_pull` take `const std::vector<const char*>&` (argv), and the trusted
+`from_c` adapter took the same: 3 errors after the compiler update. The public API now takes
+`std::span<const char* const>`, which callers pass their vectors to unchanged.
+
+#### G3. COVERAGE NOTE: what the checker did not see
 R2's `back()` on an empty string and R4's loop are outside its model (bounds are hardened libc++'s job;
 termination is not checked). R1 and R3 it pointed near: it refused the raw buffer, not the missing bound.
-||||||| b046ac0f
 
+## pairing_connection/pairing_connection.cpp
 
-# pairing_connection.cpp under -fsafe-cxx
-
-Branch `safe-cxx-pairing`: fixes in 3b91fb60, e075177c, 93d3de2a, e035c730, eef9dcf7 (made on the
-original structure, before the port), port in d86d4f6c. Original line numbers are from 451297c;
-"port:" lines are from this branch. New header: `pairing_connection/pairing_header.h` (the wire
+Fixes 4015406f, 2fe59ad8, 605aaa88, a8b5443e, 70c35a96, ffbda882, ce686b37, 6b4631e2; port
+f7a2e15d. Original line numbers are from 451297c; "port:" lines are from the port. New header: `pairing_connection/pairing_header.h` (the wire
 header parse and build, split out so the difftest can include it). No other file changed.
 
 The file has one thread of its own: `Start()` (451297c:291) spawns the worker `StartWorker()` (407),
@@ -452,25 +586,25 @@ result callback. The other side of every race below is whoever destroys the ctx:
 `connections_.clear()`, 403 `erase`), from `~PairingClientImpl` (client/pairing/pairing_client.cpp:99),
 or at the end of `adb_wifi_pair_device`.
 
-## Counts
+### Counts
 
 | | |
 |---|---|
 | checker errors located in pairing_connection.cpp, 451297c | 219 (114 of them from absl's LOG macro, finding P5) |
-| after the LOG fix (3b91fb60) | 105 |
+| after the LOG fix (4015406f) | 105 (earlier compiler, not remeasured) |
 | after the port | 0 |
 | checker errors in pairing_header.h | 0 |
 | `__unsafe` classes | 3: `TlsChannel`, `PairingAuth`, `PairingCApi` |
-| `__unsafe` functions | 24: 3 free, `Sock` 3, `Sink` 2, `TlsChannel` 6, `PairingAuth` 7, `PairingCApi` 3 |
+| `__unsafe` functions | 25 declaration lines: free, `Sock`, `Sink`, `TlsChannel`, `PairingAuth`, `PairingCApi` |
 | `__unsafe { }` blocks | 0 |
 | plain build (checker clang without -fsafe-cxx; Homebrew clang with the compile_commands line, -Wall) | 0 errors, 0 warnings |
 | planted errors in checked bodies (pointer arithmetic in Run, `[&worker]` thread capture, dangling view) | all 3 reported, so the bodies are checked |
-| lifecycle repro (`adb-wt/pairing_lifecycle_repro.cpp`: real ctx, fake plaintext TLS, identity pairing_auth, socketpair) | 3b91fb60: 3 of 7 checks fail; port: 0 fail |
-| same under TSan | 3b91fb60: data race on `fd_` (dtor 161 vs NotifyResult 273); port: clean |
+| lifecycle repro (`adb-wt/pairing_lifecycle_repro.cpp`: real ctx, fake plaintext TLS, identity pairing_auth, socketpair) | 4015406f (only the LOG fix): 3 of 7 checks fail; after 70c35a96 and at the port: 0 fail |
+| same under TSan | 4015406f: data races on `fd_` (dtor 161 vs NotifyResult 273); at the tip: clean |
 | header difftest (`adb-wt/pairing_header_difftest.cpp`, 2M random 6-byte inputs, old struct cast vs pairing_header.h, parse and build) | 0 diffs; planted `>=` payload bound: 8102 diffs; planted encode byte swap: 490592 diffs |
 | pairing_connection_test.cpp | not run: not in this CMake build (needs gtest and a built boringssl) |
 
-## Port shape
+### Port shape
 
 The worker no longer runs on `this`. `PairingWorker` owns the password, PeerInfo bytes, cert, key,
 the callback (`Sink`) and a `std::shared_ptr<const Sock>`, and is moved into a `std::jthread`. The
@@ -486,7 +620,7 @@ closed, P2); the callback gets a pointer to a copy of the PeerInfo instead of a 
 callers copy it before returning); `Start` takes the fd only after the CAS (P3); a PeerInfo without
 a NUL is refused (P4).
 
-## __unsafe sites (port lines)
+### __unsafe sites (port lines)
 
 | Line | What | Why |
 |---|---|---|
@@ -498,9 +632,9 @@ a NUL is refused (P4).
 | 166-205 | `PairingAuth` | pairing_auth's C API takes raw buffers; `Decrypt` relies on `SafeDecryptedSize` for the output size |
 | 541-564 | `PairingCApi` | `new`/`delete` of the ctx for the C API (sockets finding 12) |
 
-## Findings
+### Findings
 
-### P1. REAL BUG: the destructor closes the fd the worker is still using (451297c:159-165; fixed in e075177c)
+#### P1. REAL BUG: the destructor closes the fd the worker is still using (451297c:159-165; fix 2fe59ad8)
 Threads: the worker (`StartWorker`, 407) and the destroying thread (ConnectionEventsWorker or the
 pairing client's owner). Shared state: `fd_`, and the fd number that `tls_` holds as a
 `borrowed_fd`. `~PairingConnectionCtx` does `fd_.reset()` then `thread_.join()`. Three effects:
@@ -521,31 +655,31 @@ close/join order I found while moving the state into the thread. In the port it 
 checked code cannot close a number, and the socket is shared, so it closes only after both sides
 are done.
 
-### P2. REAL BUG: SSL_shutdown writes to the fd after it is closed, every time (451297c:159-165, 146-148; fixed in eef9dcf7)
+#### P2. REAL BUG: SSL_shutdown writes to the fd after it is closed, every time (451297c:159-165, 146-148; fix 70c35a96)
 After the dtor body, members are destroyed in reverse order: `fd_` is already closed, then
 `~TlsConnectionImpl` calls `SSL_shutdown` (tls_connection.cpp:99-103), which writes a close_notify
 alert to the fd number. If another thread opened a descriptor in between, the alert lands in it: on
 the host that is the adb server, with transports and client sockets opening all the time.
 Deterministic order, not a race: it happens on every destroy after a handshake. Reproduced: the
-fake TLS checks `fcntl(F_GETFD)` in its destructor; at 3b91fb60 and after e075177c the fd is
-already closed, after eef9dcf7 and in the port it is open. Found while reviewing the rewrite, not
+fake TLS checks `fcntl(F_GETFD)` in its destructor; before 70c35a96 the fd is
+already closed, after it and in the port it is open. Found while reviewing the rewrite, not
 pointed at by the checker.
 
-### P3. REAL BUG (latent): a refused second `Start()` closes the running connection's fd (451297c:281-286; fixed in 93d3de2a)
+#### P3. REAL BUG (latent): a refused second `Start()` closes the running connection's fd (451297c:281-286; fix 605aaa88)
 `fd_.reset(fd)` runs before the CAS, so a second `Start` closes the fd the worker uses (P1 again)
 and keeps the new one although it returns false; pairing_server.cpp:379 then closes that fd too
 (`ufd.reset(fd)` on false), a double close. No caller starts a ctx twice. Found while porting Start.
 
-### P4. REAL BUG: a peer's PeerInfo without a NUL is read past its end by both callers (451297c:395-401; fixed in e035c730)
+#### P4. REAL BUG: a peer's PeerInfo without a NUL is read past its end by both callers (451297c:395-401; fix a8b5443e)
 The decrypted PeerInfo is checked only for size. pairing_server.cpp:319 builds
 `std::string(reinterpret_cast<const char*>(peer_info->data))` and adb_wifi.cpp:253 does the same for
 the device GUID, so 8191 non-NUL bytes make `strlen` run off the struct (into the ctx's later
 fields on the server side, the stack on the host). The peer must know the pairing code (it is after
-SPAKE2). Reproduced in the repro (an unterminated PeerInfo was delivered at 3b91fb60, refused after
-e035c730); the over-read itself is by reading. The checker refused the `memcpy` at 401; the missing
+SPAKE2). Reproduced in the repro (an unterminated PeerInfo was delivered before a8b5443e, refused
+after); the over-read itself is by reading. The checker refused the `memcpy` at 401; the missing
 check I found reviewing what the copy feeds.
 
-### P5. BUILD BUG: this file's LOG is absl's, not libbase's (fixed in 3b91fb60)
+#### P5. BUILD BUG: this file's LOG is absl's, not libbase's (fix 4015406f; this build only, not for upstream)
 Homebrew's protobuf is built with abseil, and `pairing.pb.h` pulls in `absl/log/log.h`, whose `LOG`
 replaces libbase's (included earlier). In this android-tools build every LOG here goes to absl's
 stderr sink, not the adb log, and `LOG(FATAL)` goes through absl. The checker pointed at it: 114
@@ -553,24 +687,26 @@ stderr sink, not the adb log, and `LOG(FATAL)` goes through absl. The checker po
 are absl's. Other adb files that include a `.pb.h` after `logging.h` likely have the same issue (not
 checked). AOSP's protobuf-lite has no absl, so it is specific to this build.
 
-### P6. REAL BUG (latent UB): misaligned 32-bit load of the payload size (451297c:242)
+#### P6. REAL BUG (latent UB): misaligned 32-bit load of the payload size (451297c:242; fix ffbda882)
 `ntohl(*(reinterpret_cast<uint32_t*>(p)))` with `p` two bytes into a vector. Reproduced with
 UBSan (`-fsanitize=alignment`, "load of misaligned address"); harmless on x86 and arm64. The port
 assembles the bytes. Checker pointed at it (reinterpret_cast).
 
-### P7. REAL BUG (latent, big-endian only): CheckHeaderType compares the enum's first byte (451297c:263)
+#### P7. REAL BUG (latent, big-endian only): CheckHeaderType compares the enum's first byte (451297c:263; fix ce686b37)
 `*reinterpret_cast<uint8_t*>(&expected_type)` reads the low byte only on little-endian; on a
 big-endian host it reads 0 and PEER_INFO never matches. No big-endian Android target. Checker
 pointed at it; the port uses `static_cast`.
 
-### P8. REAL BUG (not fixed, outside the file): the host's result waiter is used after it is gone (client/adb_wifi.cpp:53-65, 226-241)
+#### P8. REAL BUG (outside the file; fix 6b4631e2): the host's result waiter is used after it is gone (client/adb_wifi.cpp:53-65, 226-241)
 `PairingResultWaiter::OnResult` (worker thread) sets `is_valid_`, unlocks, then calls
 `p->cv_.notify_one()`. The waiting thread (`adb_wifi_pair_device`) can wake in between (spurious
 wakeup, or the lock release with the predicate already true), return, and destroy `waiter` (it is
 declared after `client`, so it dies first), and the worker's `notify_one` then runs on a destroyed
-condition variable. By reading. Fix: notify under the lock, or declare the waiter before the client.
+condition variable. A standalone model with forced spurious wakeups shows the waiter destroyed before notify_one
+runs; sanitizers cannot see the use itself (notify_one is in uninstrumented libc++). Fix: notify
+under the lock.
 
-### Callback lifetime, destructor order, stop vs start
+#### Callback lifetime, destructor order, stop vs start
 The callback cannot run after `pairing_connection_destroy` returns: it runs on the worker, which the
 destructor joins. It does run during the destructor, which the header promises ("cb is guaranteed
 to be invoked, even if you destroy the ctx"); the server's callback touches only `conn_mutex_` and
@@ -579,13 +715,13 @@ and `~PairingServerCtx` joins its own threads first). A callback that destroyed 
 join the worker from itself and `std::terminate`; no caller does. There is no `stop()`: destroying
 is stopping, and both callers start and destroy a ctx on the same thread, so stop cannot race start.
 
-### F1. FALSE POSITIVE: "non-null member `tls_` possibly null" and fields without defaults (451297c:153)
+#### F1. FALSE POSITIVE: "non-null member `tls_` possibly null" and fields without defaults (451297c:153)
 `tls_` is set in SetupTlsConnection before any use and checked for null there. Style only; in the
 port the TLS object is a local.
 
-## Checker gaps
+### Checker gaps
 
-### G1. A trusted object's non-const member is assumed to keep every argument (T11)
+#### G1. A trusted object's non-const member is assumed to keep every argument (T11)
 `tls.WriteFully(header::Encode(h))` was refused (a temporary "does not live long enough"), and
 passing `tls` and `auth` to one function was refused as overlapping, because each non-const member
 of a `class __unsafe` may store a borrow of its arguments. There is no way to say a parameter is not
@@ -593,19 +729,19 @@ retained. The port makes the TLS and SPAKE2 methods `const` (their session state
 checked code, T6 b) and passes owned copies (`Bytes` by value) to the constructors. That is a
 promise stretched, not a proof.
 
-### G2. A checked class cannot hold a trusted object, even one marked `[[gsl::Owner]]`
+#### G2. A checked class cannot hold a trusted object, even one marked `[[gsl::Owner]]`
 `std::shared_ptr<const Sock>` was refused as "a field holding a raw pointer" while `Sock` was a
 `class __unsafe [[gsl::Owner]]` holding only an `android::base::unique_fd`, and so was a trusted
 `Sink`. The port makes `Sock` a plain class with an `int` and `__unsafe` members, and `Sink` keeps
 the callback and `void*` as `uintptr_t`. The integer round trip hides the pointer from every rule:
 nothing would stop a `Sink` outliving its `opaque`.
 
-### G3. Nothing ties a C callback's `opaque` to the thread that calls it
+#### G3. Nothing ties a C callback's `opaque` to the thread that calls it
 P8 and the self-destroy hazard are both about what `opaque` points to on the worker thread. The
 checker sees an integer. A way to declare "this callback and its argument go to another thread"
 at the trusted `Sink` (like transport.cpp's G4) would let it ask for Send on what `opaque` names.
 
-### G4. OS semantics are out of reach (P1 c)
+#### G4. OS semantics are out of reach (P1 c)
 That `close()` does not wake a blocked reader on Linux is not something a type rule sees. The port
 is right because checked code cannot close a number at all and the socket is shared until both
 sides finish; the `Shutdown()` call that makes the destructor prompt is still a trusted promise.

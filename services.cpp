@@ -210,9 +210,12 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
     while (true) {
         bool is_ambiguous = false;
         std::string error = "unknown error";
+        // The state as acquire_one_transport saw it under the transport lock: this runs on its own
+        // thread, and t may be freed by the main thread once the lock is released.
+        ConnectionState t_state = kCsAny;
         atransport* t =
                 acquire_one_transport(transport_type, !serial.empty() ? serial.c_str() : nullptr,
-                                      transport_id, &is_ambiguous, &error);
+                                      transport_id, &is_ambiguous, &error, false, &t_state);
 
         // If the target transport disconnect (to wait-for) is unclear, punt
         // to the user for corrective action (e.g. specify `adb -s <>
@@ -236,7 +239,7 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
                     return;
                 }
             } else {
-                if (t && (state == kCsAny || state == t->GetConnectionState())) {
+                if (t && (state == kCsAny || state == t_state)) {
                     SendOkay(fd);
                     return;
                 }

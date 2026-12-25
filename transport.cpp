@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -385,15 +386,20 @@ class __unsafe ReconnectHandler {
         atransport* transport;
         std::chrono::steady_clock::time_point reconnect_time;
         size_t attempts_left = 0;
-
-        __unsafe bool operator<(const ReconnectAttempt& rhs) const {
-            if (reconnect_time == rhs.reconnect_time) {
-                return reinterpret_cast<uintptr_t>(transport) <
-                       reinterpret_cast<uintptr_t>(rhs.transport);
-            }
-            return reconnect_time < rhs.reconnect_time;
-        }
     };
+    // The queue order: due time, then the transport's address, as the original set compared.
+    // A key of its own because a comparison taking an attempt (which holds a raw pointer) is
+    // refused even when trusted.
+    struct QueueKey {
+        std::chrono::steady_clock::time_point reconnect_time;
+        uintptr_t transport = 0;
+        auto operator<=>(const QueueKey&) const = default;
+    };
+    __unsafe void Enqueue(ReconnectAttempt attempt) REQUIRES(reconnect_mutex_) {
+        reconnect_queue_.emplace(
+                QueueKey{attempt.reconnect_time, reinterpret_cast<uintptr_t>(attempt.transport)},
+                attempt);
+    }
 
     enum class Wake { Stop, Again, Due };
     struct Wakeup {
@@ -411,7 +417,7 @@ class __unsafe ReconnectHandler {
     bool running_ GUARDED_BY(reconnect_mutex_) = true;
     std::thread handler_thread_;
     std::condition_variable reconnect_cv_;
-    std::set<ReconnectAttempt> reconnect_queue_ GUARDED_BY(reconnect_mutex_);
+    std::map<QueueKey, ReconnectAttempt> reconnect_queue_ GUARDED_BY(reconnect_mutex_);
 
     DISALLOW_COPY_AND_ASSIGN(ReconnectHandler);
 };
@@ -433,7 +439,7 @@ __unsafe void ReconnectHandler::Stop() {
     // Drain the queue to free all resources.
     std::lock_guard<std::mutex> lock(reconnect_mutex_);
     while (!reconnect_queue_.empty()) {
-        ReconnectAttempt attempt = *reconnect_queue_.begin();
+        ReconnectAttempt attempt = reconnect_queue_.begin()->second;
         reconnect_queue_.erase(reconnect_queue_.begin());
         remove_transport(attempt.transport);
     }
@@ -446,22 +452,13 @@ __unsafe void ReconnectHandler::TrackTransport(atransport* transport) {
         if (!running_) return;
         // Arbitrary sleep to give adbd time to get ready, if we disconnected because it exited.
         auto reconnect_time = std::chrono::steady_clock::now() + 250ms;
-        reconnect_queue_.emplace(
-                ReconnectAttempt{transport, reconnect_time, ReconnectHandler::kMaxAttempts});
+        Enqueue(ReconnectAttempt{transport, reconnect_time, ReconnectHandler::kMaxAttempts});
     }
     reconnect_cv_.notify_one();
 }
 
 __unsafe void ReconnectHandler::CheckForKicked() {
     reconnect_cv_.notify_one();
-}
-
-// The time the first queued attempt is due, or an hour from now when none is: Run() used to wait
-// with no timeout then; waking hourly to find nothing is harmless.
-template <class Queue>
-__unsafe static std::chrono::steady_clock::time_point first_deadline(const Queue& queue) {
-    if (queue.empty()) return std::chrono::steady_clock::now() + 1h;
-    return queue.begin()->reconnect_time;
 }
 
 // One wait of Run(), split out so the condition variable wait starts a locked method.
@@ -471,17 +468,21 @@ __unsafe ReconnectHandler::Wakeup ReconnectHandler::WaitForAttempt() {
     //        even if we use steady_clock throughout. This problem goes away once we
     //        switch to libc++.
     std::unique_lock<std::mutex> lock(reconnect_mutex_);
-    reconnect_cv_.wait_until(lock, first_deadline(reconnect_queue_));
+    // The first queued attempt's due time, or an hour from now when none is: the original waited
+    // with no timeout then; waking hourly to find nothing is harmless.
+    auto deadline = reconnect_queue_.empty() ? std::chrono::steady_clock::now() + 1h
+                                             : reconnect_queue_.begin()->first.reconnect_time;
+    reconnect_cv_.wait_until(lock, deadline);
 
     if (!running_) return {Wake::Stop, {}};
 
     // Scan the whole list for kicked transports, so that we immediately handle an explicit
     // disconnect request.
     for (auto it = reconnect_queue_.begin(); it != reconnect_queue_.end();) {
-        if (it->transport->kicked()) {
+        if (it->second.transport->kicked()) {
             DLOG(TRANSPORT) << android::base::StringPrintf(
-                    "transport %s was kicked. giving up on it.", it->transport->name.c_str());
-            remove_transport(it->transport);
+                    "transport %s was kicked. giving up on it.", it->second.transport->name.c_str());
+            remove_transport(it->second.transport);
             it = reconnect_queue_.erase(it);
         } else {
             ++it;
@@ -493,11 +494,11 @@ __unsafe ReconnectHandler::Wakeup ReconnectHandler::WaitForAttempt() {
     // Go back to sleep if we either woke up spuriously, or we were woken up to remove
     // a kicked transport, and the first transport isn't ready for reconnection yet.
     auto now = std::chrono::steady_clock::now();
-    if (reconnect_queue_.begin()->reconnect_time > now) {
+    if (reconnect_queue_.begin()->first.reconnect_time > now) {
         return {Wake::Again, {}};
     }
 
-    Wakeup due{Wake::Due, *reconnect_queue_.begin()};
+    Wakeup due{Wake::Due, reconnect_queue_.begin()->second};
     reconnect_queue_.erase(reconnect_queue_.begin());
     return due;
 }
@@ -524,7 +525,7 @@ __unsafe void ReconnectHandler::Run() {
                 }
 
                 std::lock_guard<std::mutex> lock(reconnect_mutex_);
-                reconnect_queue_.emplace(ReconnectAttempt{
+                Enqueue(ReconnectAttempt{
                         attempt.transport,
                         std::chrono::steady_clock::now() + ReconnectHandler::kDefaultTimeout,
                         attempt.attempts_left - 1});
@@ -566,7 +567,8 @@ void Connection::Reset() {
     Stop();
 }
 
-std::string Connection::Serial() const {
+// Trusted: reads the owner back pointer, the raw storage of an owner class.
+__unsafe std::string Connection::Serial() const {
     return transport_ ? transport_->serial_name() : "<unknown>";
 }
 
@@ -841,7 +843,26 @@ __unsafe bool FdConnection::DoTlsHandshake(RSA* key, std::string*) {
     // Allow any server certificate
     tls_->SetCertVerifyCallback([](X509_STORE_CTX*) { return 1; });
 
+    // Time the handshake out as adbd does: BlockingConnectionAdapter holds its mutex for the
+    // whole handshake, so a peer that sends STLS and then stalls would block every Kick() and
+    // Stop() of this transport, and with them the fdevent thread, for as long as it stalls.
+    struct timeval timeout;
+    timeout.tv_sec = 3;
+    timeout.tv_usec = 0;
+    if (adb_setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+        PLOG(ERROR) << "failed to set TLS handshake read timeout";
+    }
+    if (adb_setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+        PLOG(ERROR) << "failed to set TLS handshake write timeout";
+    }
+
     auto err = tls_->DoHandshake();
+
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 0;
+    adb_setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    adb_setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
     if (err == TlsError::Success) {
         return true;
     }
@@ -1177,6 +1198,9 @@ static void fdevent_register_transport(atransport* t) {
                 send_connect(t);
             } else {
                 DLOG(TRANSPORT) << "transport:" << t->name << " failed to start.";
+                // Unregister it: left in pending_list, it would never be freed and would make
+                // every later connect to the same serial fail with EALREADY.
+                remove_transport(t);
                 return;
             }
         }
@@ -1405,7 +1429,8 @@ __unsafe static void set_flag(bool* flag) {
 
 atransport* acquire_one_transport(TransportType type, const char* transport_name_arg,
                                   TransportId transport_id, bool* is_ambiguous,
-                                  std::string* error_out, bool accept_any_state) {
+                                  std::string* error_out, bool accept_any_state,
+                                  ConnectionState* state_out) {
     const std::optional<std::string> transport_name = opt_string(transport_name_arg);
     TransportChoice choice;
     if (transport_id != 0) {
@@ -1470,6 +1495,7 @@ atransport* acquire_one_transport(TransportType type, const char* transport_name
     }
 
     if (result) {
+        if (state_out) *state_out = choice.state;
         choice.error = "success";
     }
     *error_out = std::move(choice.error);
@@ -1477,18 +1503,21 @@ atransport* acquire_one_transport(TransportType type, const char* transport_name
     return result;
 }
 
-bool ConnectionWaitable::WaitForConnection(std::chrono::milliseconds timeout) {
+std::optional<ConnectionState> ConnectionWaitable::WaitForConnection(
+        std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mutex_);
     bool ready = cv_.wait_for(lock, timeout,
                               [this]() REQUIRES(mutex_) { return connection_established_ready_; });
-    return ready && connection_established_;
+    if (!ready || !connection_established_) return std::nullopt;
+    return state_;
 }
 
-void ConnectionWaitable::SetConnectionEstablished(bool success) {
+void ConnectionWaitable::SetConnectionEstablished(bool success, ConnectionState state) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (connection_established_ready_) return;
     connection_established_ready_ = true;
     connection_established_ = success;
+    state_ = state;
     DLOG(TRANSPORT) << "connection established with " << success;
     // Notified with the lock held now; the waiter still wakes once the lock is released.
     cv_.notify_one();
@@ -1797,7 +1826,7 @@ bool atransport::MatchesTarget(const std::string& target) const {
 }
 
 void atransport::SetConnectionEstablished(bool success) {
-    connection_waitable_->SetConnectionEstablished(success);
+    connection_waitable_->SetConnectionEstablished(success, GetConnectionState());
 }
 
 // reconnect_ is a std::function the caller supplied; it is handed the raw transport.
@@ -1845,18 +1874,8 @@ static adb::proto::ConnectionState adbStateFromProto(ConnectionState state) {
 }
 
 // Protobuf glue: add_device() returns a raw pointer into the message, and the serializers write
-// through std::string*.
-__unsafe static std::string serialize_devices(const adb::proto::Devices& devices,
-                                              bool text_version) {
-    std::string proto;
-    if (text_version) {
-        google::protobuf::TextFormat::PrintToString(devices, &proto);
-    } else {
-        devices.SerializeToString(&proto);
-    }
-    return proto;
-}
-
+// through std::string*. One function, since a parameter of the message type (it holds pointers)
+// is refused even in trusted code.
 __unsafe static std::string transportListToProto(bool text_version) {
     adb::proto::Devices devices;
     TransportRegistry::each_sorted([&devices](const atransport* t) {
@@ -1873,7 +1892,13 @@ __unsafe static std::string transportListToProto(bool text_version) {
         device->set_max_speed(ConnectionOf::max_speed(t));
         device->set_transport_id(t->id);
     });
-    return serialize_devices(devices, text_version);
+    std::string proto;
+    if (text_version) {
+        google::protobuf::TextFormat::PrintToString(devices, &proto);
+    } else {
+        devices.SerializeToString(&proto);
+    }
+    return proto;
 }
 
 static void append_transport_info(std::string& result, std::string_view key,
@@ -2017,12 +2042,15 @@ bool register_socket_transport(unique_fd s, std::string transport_name, int port
     }
 
 #if ADB_HOST
-    if (!waitable->WaitForConnection(std::chrono::seconds(10))) {
+    // Not t->GetConnectionState(): once the waitable is set, the main thread may kick and
+    // delete t (adb disconnect from another client) before this thread runs.
+    std::optional<ConnectionState> state = waitable->WaitForConnection(std::chrono::seconds(10));
+    if (!state) {
         set_error(error, ETIMEDOUT);
         return false;
     }
 
-    if (t->GetConnectionState() == kCsUnauthorized) {
+    if (*state == kCsUnauthorized) {
         set_error(error, EPERM);
         return false;
     }
