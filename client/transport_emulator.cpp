@@ -95,7 +95,7 @@ void connect_device(const std::string& address, std::string* response) {
 
     DLOG(TRANSPORT) << android::base::StringPrintf("connection requested to '%s'", address.c_str());
     unique_fd fd;
-    int port;
+    int port = 0;  // Read as the default port of a "vsock:cid" address.
     std::string transport_name, prefix_addr;
 
     // If address does not match any socket type, it should default to TCP.
@@ -115,7 +115,7 @@ void connect_device(const std::string& address, std::string* response) {
         }
         std::string response;
         unique_fd fd;
-        int port;
+        int port = 0;
         std::string serial;
         socket_spec_connect(&fd, prefix_addr, &port, &serial, &response);
         if (fd == -1) {
