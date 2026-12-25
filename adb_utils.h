@@ -17,6 +17,7 @@
 #pragma once
 
 #include <errno.h>
+#include <sys/stat.h>
 
 #include <charconv>
 #include <condition_variable>
@@ -69,6 +70,9 @@ std::string perror_str(std::string_view msg);
 // getenv, copied. Trusted: |name| is a C string, and nothing in adb changes the environment of a
 // running server from another thread.
 __unsafe std::optional<std::string> get_env(const char* name);
+
+// stat(2), or nullopt with errno set.
+__unsafe std::optional<struct stat> stat_path(const std::string& path);
 
 // android::base::ParseInt, or nullopt.
 __unsafe std::optional<int> parse_int(const std::string& s);

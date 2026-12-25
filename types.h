@@ -81,6 +81,13 @@ struct Block {
         std::copy(begin, end, data_.get());
     }
 
+    // A copy of |bytes|.
+    void assign(std::span<const char> bytes) {
+        clear();
+        allocate(bytes.size());
+        copy_bytes(this->bytes(), bytes);
+    }
+
     void clear() {
         data_ = nullptr;
         capacity_ = 0;
@@ -248,7 +255,7 @@ struct IOVector {
             start_index_ = 0;
         }
         chain_length_ += block.size();
-        chain_.emplace_back(std::move(block));
+        chain_.push_back(std::move(block));
     }
 
     void trim_front();

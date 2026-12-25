@@ -203,7 +203,7 @@ inline int network_local_server(const char* name, int namespace_id, int type, st
     abort(); // Windows-only, and libbase logging conflicts with Win32 ERROR.
 }
 
-int network_connect(const std::string& host, int port, int type, int timeout,
+__unsafe int network_connect(const std::string& host, int port, int type, int timeout,
                     std::string* error);
 
 extern int adb_socket_accept(borrowed_fd serverfd, struct sockaddr* addr, socklen_t* addrlen);
@@ -638,7 +638,7 @@ __unsafe inline int network_local_server(const char* name, int namespace_id, int
     return _fd_set_error_str(socket_local_server(name, namespace_id, type), error);
 }
 
-int network_connect(const std::string& host, int port, int type, int timeout, std::string* error);
+__unsafe int network_connect(const std::string& host, int port, int type, int timeout, std::string* error);
 
 __unsafe static inline int adb_socket_accept(borrowed_fd serverfd, struct sockaddr* addr,
                                     socklen_t* addrlen) {
@@ -818,7 +818,7 @@ __unsafe static inline void disable_tcp_nagle(borrowed_fd fd) {
 // Sets TCP socket |fd| to send a keepalive TCP message every |interval_sec| seconds. Set
 // |interval_sec| to 0 to disable keepalives. If keepalives are enabled, the connection will be
 // configured to drop after 10 missed keepalives. Returns true on success.
-bool set_tcp_keepalive(borrowed_fd fd, int interval_sec);
+__unsafe bool set_tcp_keepalive(borrowed_fd fd, int interval_sec);
 
 // Returns a human-readable OS version string.
 __unsafe extern std::string GetOSVersion();

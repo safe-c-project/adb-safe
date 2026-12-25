@@ -23,7 +23,7 @@
 
 #include "safe_cxx.h"
 
-void adb_wifi_pair_device(const std::string& host, const std::string& password,
+__unsafe void adb_wifi_pair_device(const std::string& host, const std::string& password,
                           std::string& response);
 
 // An accessor to the list of known hosts (known_host). Nothing is cached, every operation

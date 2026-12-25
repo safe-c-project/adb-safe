@@ -74,8 +74,7 @@ bool getcwd(std::string* s) {
   return (cwd != nullptr);
 }
 
-// stat(2), or nullopt with errno set.
-__unsafe static std::optional<struct stat> stat_path(const std::string& path) {
+std::optional<struct stat> stat_path(const std::string& path) {
     struct stat sb;
     if (stat(path.c_str(), &sb) == -1) return std::nullopt;
     return sb;

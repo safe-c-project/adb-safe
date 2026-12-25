@@ -46,6 +46,15 @@
 #define ADB_OWNER
 #endif
 
+// The address of |object|, for a function that takes a pointer to it. Checked code may not write "&x",
+// because the checker does not follow a bare address. It does follow this result as a borrow of
+// |object|: returning it, passing it with something it overlaps, or using it after |object| moves is
+// still an error.
+template <typename T>
+__unsafe constexpr T* out_param(T& object ADB_LIFETIMEBOUND) {
+    return &object;
+}
+
 // A raw pointer stored in an object, and the promise that goes with it: the checker does not follow
 // it, so the code that stores and clears it must keep it valid. Reads and writes like a T*.
 template <typename T>

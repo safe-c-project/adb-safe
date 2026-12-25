@@ -119,7 +119,7 @@ class TlsConnection {
 
     // Helper to set the certificate and key strings to a SSL client/server.
     // Useful when in the set-certificate callback.
-    static bool SetCertAndKey(SSL* ssl, std::string_view cert_chain, std::string_view priv_key);
+    __unsafe static bool SetCertAndKey(SSL* ssl, std::string_view cert_chain, std::string_view priv_key);
 
   protected:
     TlsConnection() = default;

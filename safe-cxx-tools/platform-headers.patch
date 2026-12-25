@@ -294,6 +294,59 @@
                       std::string* canonical_address, std::string* error);
  
  }  // namespace base
+--- a/checked/android-base/properties.h
++++ b/checked/android-base/properties.h
+@@ -16,7 +16,15 @@
+ 
+ #pragma once
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
+ 
++
+ #include <chrono>
+ #include <limits>
+ #include <mutex>
+@@ -30,16 +38,16 @@
+ 
+ // Returns the current value of the system property `key`,
+ // or `default_value` if the property is empty or doesn't exist.
+-std::string GetProperty(const std::string& key, const std::string& default_value);
++ADB_UNSAFE std::string GetProperty(const std::string& key, const std::string& default_value);
+ 
+ // Returns true if the system property `key` has the value "1", "y", "yes", "on", or "true",
+ // false for "0", "n", "no", "off", or "false", or `default_value` otherwise.
+-bool GetBoolProperty(const std::string& key, bool default_value);
++ADB_UNSAFE bool GetBoolProperty(const std::string& key, bool default_value);
+ 
+ // Returns the signed integer corresponding to the system property `key`.
+ // If the property is empty, doesn't exist, doesn't have an integer value, or is outside
+ // the optional bounds, returns `default_value`.
+-template <typename T> T GetIntProperty(const std::string& key,
++template <typename T> ADB_UNSAFE T GetIntProperty(const std::string& key,
+                                        T default_value,
+                                        T min = std::numeric_limits<T>::min(),
+                                        T max = std::numeric_limits<T>::max());
+@@ -47,12 +55,12 @@
+ // Returns the unsigned integer corresponding to the system property `key`.
+ // If the property is empty, doesn't exist, doesn't have an integer value, or is outside
+ // the optional bound, returns `default_value`.
+-template <typename T> T GetUintProperty(const std::string& key,
++template <typename T> ADB_UNSAFE T GetUintProperty(const std::string& key,
+                                         T default_value,
+                                         T max = std::numeric_limits<T>::max());
+ 
+ // Sets the system property `key` to `value`.
+-bool SetProperty(const std::string& key, const std::string& value);
++ADB_UNSAFE bool SetProperty(const std::string& key, const std::string& value);
+ 
+ // Waits for the system property `key` to have the value `expected_value`.
+ // Times out after `relative_timeout`.
 --- a/checked/android-base/stringprintf.h
 +++ b/checked/android-base/stringprintf.h
 @@ -16,6 +16,14 @@
@@ -420,7 +473,74 @@
  
 --- a/checked/cutils/sockets.h
 +++ b/checked/cutils/sockets.h
-@@ -125,9 +125,9 @@
+@@ -16,6 +16,14 @@
+ 
+ #pragma once
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
++
+ #include <errno.h>
+ #include <limits.h>
+ #include <stdio.h>
+@@ -53,7 +61,7 @@
+  * descriptor of our init-managed Unix domain socket. `name' is the name of the
+  * socket, as given in init.rc. Returns -1 on error.
+  */
+-int android_get_control_socket(const char* name);
++ADB_UNSAFE int android_get_control_socket(const char* name);
+ 
+ /*
+  * See also android.os.LocalSocketAddress.Namespace
+@@ -84,19 +92,19 @@
+  *
+  * These functions return INVALID_SOCKET (-1) on failure for all platforms.
+  */
+-cutils_socket_t socket_network_client(const char* host, int port, int type);
+-int socket_network_client_timeout(const char* host, int port, int type,
++ADB_UNSAFE cutils_socket_t socket_network_client(const char* host, int port, int type);
++ADB_UNSAFE int socket_network_client_timeout(const char* host, int port, int type,
+                                   int timeout, int* getaddrinfo_error);
+-int socket_local_server(const char* name, int namespaceId, int type);
+-int socket_local_server_bind(int s, const char* name, int namespaceId);
+-int socket_local_client_connect(int fd, const char *name, int namespaceId,
++ADB_UNSAFE int socket_local_server(const char* name, int namespaceId, int type);
++ADB_UNSAFE int socket_local_server_bind(int s, const char* name, int namespaceId);
++ADB_UNSAFE int socket_local_client_connect(int fd, const char *name, int namespaceId,
+                                 int type);
+-int socket_local_client(const char* name, int namespaceId, int type);
++ADB_UNSAFE int socket_local_client(const char* name, int namespaceId, int type);
+ 
+ // timeout_ms is passed to poll(2). -1 means infinite timeout. 0 means no timeout is installed.
+-int socket_local_client_timeout(const char* name, int namespaceId, int type, int timeout_ms);
++ADB_UNSAFE int socket_local_client_timeout(const char* name, int namespaceId, int type, int timeout_ms);
+ 
+-cutils_socket_t socket_inaddr_any_server(int port, int type);
++ADB_UNSAFE cutils_socket_t socket_inaddr_any_server(int port, int type);
+ 
+ /*
+  * Closes a cutils_socket_t. Windows doesn't allow calling close() on a socket
+@@ -104,12 +112,12 @@
+  *
+  * Returns 0 on success.
+  */
+-int socket_close(cutils_socket_t sock);
++ADB_UNSAFE int socket_close(cutils_socket_t sock);
+ 
+ /*
+  * Returns the local port the socket is bound to or -1 on error.
+  */
+-int socket_get_local_port(cutils_socket_t sock);
++ADB_UNSAFE int socket_get_local_port(cutils_socket_t sock);
+ 
+ /*
+  * Sends to a socket from multiple buffers; wraps writev() on Unix or WSASend()
+@@ -125,14 +133,14 @@
   *
   * Returns the number of bytes written or -1 on error.
   */
@@ -433,35 +553,12 @@
  } cutils_socket_buffer_t;
  
  #define SOCKET_SEND_BUFFERS_MAX_BUFFERS 16
---- a/system/android-base/unique_fd.h
-+++ b/system/android-base/unique_fd.h
-@@ -58,7 +58,7 @@
- //
- // unique_fd itself is a specialization of unique_fd_impl with a default closer.
- template <typename Closer>
--class unique_fd_impl final {
-+class [[gsl::Owner]] unique_fd_impl final {
-  public:
-   unique_fd_impl() {}
  
-@@ -77,7 +77,7 @@
+-ssize_t socket_send_buffers(cutils_socket_t sock,
++ADB_UNSAFE ssize_t socket_send_buffers(cutils_socket_t sock,
+                             const cutils_socket_buffer_t* buffers,
+                             size_t num_buffers);
  
-   [[clang::reinitializes]] void reset(int new_value = -1) { reset(new_value, nullptr); }
- 
--  int get() const { return fd_; }
-+  [[clang::safe_cxx_effect(reads)]] int get() const { return fd_; }
- 
- #if !defined(ANDROID_BASE_UNIQUE_FD_DISABLE_IMPLICIT_CONVERSION)
-   // unique_fd's operator int is dangerous, but we have way too much code that
-@@ -289,7 +289,7 @@
- // If you think of unique_fd as being like std::string in that represents
- // ownership, borrowed_fd is like std::string_view (and int is like const
- // char*).
--struct borrowed_fd {
-+struct [[clang::trusted_interface]] borrowed_fd {
-   /* implicit */ borrowed_fd(int fd) : fd_(fd) {}  // NOLINT
-   template <typename T>
-   /* implicit */ borrowed_fd(const unique_fd_impl<T>& ufd) : fd_(ufd.get()) {}  // NOLINT
 --- a/checked/diagnose_usb.h
 +++ b/checked/diagnose_usb.h
 @@ -21,7 +21,7 @@
@@ -508,3 +605,32 @@
  
  /**
   * Returns the UTF-16 length of UTF-8 string "src". Returns -1 in case
+--- a/system/android-base/unique_fd.h
++++ b/system/android-base/unique_fd.h
+@@ -58,7 +58,7 @@
+ //
+ // unique_fd itself is a specialization of unique_fd_impl with a default closer.
+ template <typename Closer>
+-class unique_fd_impl final {
++class [[gsl::Owner]] unique_fd_impl final {
+  public:
+   unique_fd_impl() {}
+ 
+@@ -77,7 +77,7 @@
+ 
+   [[clang::reinitializes]] void reset(int new_value = -1) { reset(new_value, nullptr); }
+ 
+-  int get() const { return fd_; }
++  [[clang::safe_cxx_effect(reads)]] int get() const { return fd_; }
+ 
+ #if !defined(ANDROID_BASE_UNIQUE_FD_DISABLE_IMPLICIT_CONVERSION)
+   // unique_fd's operator int is dangerous, but we have way too much code that
+@@ -289,7 +289,7 @@
+ // If you think of unique_fd as being like std::string in that represents
+ // ownership, borrowed_fd is like std::string_view (and int is like const
+ // char*).
+-struct borrowed_fd {
++struct [[clang::trusted_interface]] borrowed_fd {
+   /* implicit */ borrowed_fd(int fd) : fd_(fd) {}  // NOLINT
+   template <typename T>
+   /* implicit */ borrowed_fd(const unique_fd_impl<T>& ufd) : fd_(ufd.get()) {}  // NOLINT
