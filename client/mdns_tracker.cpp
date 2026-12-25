@@ -40,7 +40,7 @@ static std::list<MdnsTracker*> mdns_trackers [[clang::no_destroy]];
 static std::string list_mdns_services() {
     adb::proto::MdnsServices services;
 
-    mdns::discovered_services.ForAllServices([&](const ServiceInfo& service) {
+    mdns::for_all_services([&](const ServiceInfo& service) {
         adb::proto::MdnsService* s = nullptr;
 
         if (service.service == ADB_FULL_MDNS_SERVICE_TYPE(ADB_MDNS_SERVICE_TYPE)) {

@@ -17,10 +17,24 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
-#include <unordered_set>
 
 #include "transport.h"
+
+// Serial numbers of all devices which have been attached. Entries are removed when a device is
+// detached.
+class SerialSet {
+  public:
+    void insert(std::string serial);
+    void erase(std::string serial);
+    bool contains(std::string serial);
+
+  private:
+    std::mutex mutex_;
+    std::set<std::string> serials_ GUARDED_BY(mutex_);
+};
 
 // If an adb server uses ADB_LIBUSB_START_DETACHED, all devices started detached. But we need a way
 // to tell if this setting should be overridden when a device is attached and then intentionally
@@ -34,13 +48,10 @@ class AttachedDevices {
     bool ShouldStartDetached(const Connection& connection);
 
   private:
-    bool IsAttached(const std::string& serial);
-
-    std::mutex attached_devices_mutex_;
-
-    // Stores serial numbers of all devices which have been attached.
-    // Entries are cleared when a device is detached.
-    std::unordered_set<std::string> attached_devices_ GUARDED_BY(attached_devices_mutex_);
+    SerialSet attached_devices_;
 };
 
-extern AttachedDevices attached_devices;
+// The one AttachedDevices, which is a global that checked code may not name. It has its own lock.
+__unsafe void register_attached_device(const std::string& serial);
+__unsafe void register_detached_device(const std::string& serial);
+__unsafe bool should_start_detached(const Connection& connection);

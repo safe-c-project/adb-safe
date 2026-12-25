@@ -53,7 +53,9 @@ constexpr int kADBSecurePairingServiceRefIndex = 1;
 constexpr int kADBSecureConnectServiceRefIndex = 2;
 constexpr int kNumADBDNSServices = 3;
 
+#ifndef __SAFE_CXX__
 extern const char* _Nonnull kADBDNSServices[kNumADBDNSServices];
+#endif
 
 #if ADB_HOST
 #include "client/discovered_services.h"

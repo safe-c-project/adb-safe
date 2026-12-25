@@ -17,12 +17,12 @@
 #pragma once
 
 #include <android-base/thread_annotations.h>
-#include <fmt/format.h>
 
+#include <array>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -32,46 +32,30 @@
 #include <unordered_set>
 #include <vector>
 
-struct IPv4Address {
-    uint8_t bytes[4];
+#include "safe_cxx.h"
 
-    bool operator==(const IPv4Address& other) const {
-        return std::memcmp(bytes, other.bytes, sizeof(bytes)) == 0;
-    }
+struct IPv4Address {
+    std::array<uint8_t, 4> bytes{};
+
+    bool operator==(const IPv4Address& other) const = default;
 };
 
 struct IPv6Address {
-    uint8_t bytes[16];
+    std::array<uint8_t, 16> bytes{};
 
-    std::string to_string() const {
-        std::string result;
-        result.reserve(39);
-
-        for (size_t i = 0; i < 16; i += 2) {
-            uint16_t word = (static_cast<uint16_t>(bytes[i]) << 8) | bytes[i + 1];
-            result += fmt::format("{:x}", word);
-
-            if (i < 14) {
-                result += ":";
-            }
-        }
-        return result;
-    }
+    std::string to_string() const;
 
     // Allow the struct to be used in an unordered_set
-    bool operator<(const IPv6Address& other) const {
-        return std::memcmp(bytes, other.bytes, sizeof(bytes)) < 0;
-    }
+    bool operator<(const IPv6Address& other) const { return bytes < other.bytes; }
 
-    bool operator==(const IPv6Address& other) const {
-        return std::memcmp(bytes, other.bytes, sizeof(bytes)) == 0;
-    }
+    bool operator==(const IPv6Address& other) const = default;
 };
 
 struct IPv6AddressHash {
     std::size_t operator()(const IPv6Address& addr) const {
-        return std::hash<std::string_view>{}(
-                std::string_view(reinterpret_cast<const char*>(addr.bytes), sizeof(addr.bytes)));
+        std::string bytes;
+        for (uint8_t b : addr.bytes) bytes.push_back(b);
+        return std::hash<std::string>{}(bytes);
     }
 };
 
@@ -95,18 +79,12 @@ struct ServiceInfo {
     std::string hostname;
     std::optional<IPv4Address> v4_address;
     std::unordered_set<IPv6Address, IPv6AddressHash> v6_addresses;
-    uint16_t port;
+    uint16_t port = 0;
 
     // Store keys/values from TXT resource record
     std::unordered_map<std::string, std::string> attributes;
 
-    std::string v4_address_string() const {
-        if (!v4_address.has_value()) {
-            return "";
-        }
-        return fmt::format("{}.{}.{}.{}", v4_address->bytes[0], v4_address->bytes[1],
-                           v4_address->bytes[2], v4_address->bytes[3]);
-    }
+    std::string v4_address_string() const;
 
     // Parse a key/value from a TXT record. Format expected is "key=value"
     static std::tuple<bool, std::string, std::string> ParseTxtKeyValue(const std::string& kv);
@@ -123,6 +101,21 @@ enum ServiceInfoState {
 };
 
 namespace mdns {
+// The services by name, with the lock. Everything goes in and out by value.
+class ServiceTable {
+  public:
+    void Set(ServiceInfo service_info);
+    // Returns whether anything changed.
+    bool Update(ServiceInfo service_info);
+    void Erase(std::string fq_name);
+    std::optional<ServiceInfo> Find(std::string fq_name);
+    std::vector<ServiceInfo> All();
+
+  private:
+    std::mutex mutex_;
+    std::map<std::string, ServiceInfo> services_ GUARDED_BY(mutex_);
+};
+
 class DiscoveredServices {
   public:
     void ServiceCreated(const ServiceInfo& service_info);
@@ -134,14 +127,20 @@ class DiscoveredServices {
     void ServiceDeleted(const ServiceInfo& service_info);
     std::optional<ServiceInfo> FindInstance(const std::string& service,
                                             const std::string& instance);
+    // These call back on a copy of the services, with no lock held.
     void ForEachServiceNamed(const std::string& service,
                              const std::function<void(const ServiceInfo&)>& callback);
     void ForAllServices(const std::function<void(const ServiceInfo&)>& callback);
 
   private:
-    std::mutex services_mutex_;
-    std::unordered_map<std::string, ServiceInfo> services_ GUARDED_BY(services_mutex_);
+    ServiceTable services_;
 };
 
-extern DiscoveredServices discovered_services;
+// The one DiscoveredServices, a global that checked code may not name.
+__unsafe void service_created(const ServiceInfo& info);
+__unsafe bool service_updated(const ServiceInfo& info);
+__unsafe void service_deleted(const ServiceInfo& info);
+__unsafe std::optional<ServiceInfo> find_service(const std::string& service,
+                                                 const std::string& instance);
+__unsafe void for_all_services(const std::function<void(const ServiceInfo&)>& callback);
 }  // namespace mdns

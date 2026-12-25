@@ -102,7 +102,7 @@ static void device_disconnected(libusb_device* dev) {
             if (connection) {
                 connection->Stop();
                 DLOG(USB) << "libusb_hotplug: device disconnected: (Stop requested)";
-                if (connection->IsDetached() && connection->transport_ != nullptr) {
+                if (connection->IsDetached() && connection->transport_) {
                     connection->OnError("Detached device has disconnected");
                 }
             } else {

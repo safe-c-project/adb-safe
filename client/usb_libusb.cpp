@@ -32,7 +32,7 @@ LibUsbConnection::LibUsbConnection(std::unique_ptr<LibUsbDevice> device)
     : device_(std::move(device)) {}
 
 void LibUsbConnection::Init() {
-    detached_ = attached_devices.ShouldStartDetached(const_cast<LibUsbConnection&>(*this));
+    detached_ = should_start_detached(const_cast<LibUsbConnection&>(*this));
     DLOG(USB) << "Device " << device_->GetSerial() << " created detached=" << detached_;
 }
 
