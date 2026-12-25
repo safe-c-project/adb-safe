@@ -65,7 +65,7 @@ fdevent* fdevent_context::Create(unique_fd fd, std::variant<fd_func, fd_func2> f
 
     int fd_num = fd.get();
 
-    auto [it, inserted] = this->installed_fdevents_.emplace(fd_num, fdevent{});
+    auto [it, inserted] = this->installed_fdevents_.try_emplace(fd_num);
     CHECK(inserted);
 
     fdevent* fde = &it->second;
@@ -81,7 +81,6 @@ fdevent* fdevent_context::Create(unique_fd fd, std::variant<fd_func, fd_func2> f
         LOG(ERROR) << "failed to set non-blocking mode for fd " << fde->fd.get();
     }
 
-    this->fdevent_set_.insert(fde);
     this->Register(fde);
     return fde;
 }
@@ -98,8 +97,6 @@ unique_fd fdevent_context::Destroy(fdevent* fde) {
     unique_fd fd = std::move(fde->fd);
 
     auto erased = this->installed_fdevents_.erase(fd.get());
-    CHECK_EQ(1UL, erased);
-    erased = this->fdevent_set_.erase(fde);
     CHECK_EQ(1UL, erased);
 
     return fd;
@@ -153,28 +150,35 @@ void fdevent_context::HandleEvents(const std::vector<fdevent_event>& events) {
     for (const auto& event : events) {
         // Verify the fde is still installed before invoking it.  It could have been unregistered
         // and destroyed inside an earlier event handler.
-        if (this->fdevent_set_.contains(event.fde)) {
-            invoke_fde(event.fde, event.events);
+        auto it = this->installed_fdevents_.find(event.fd);
+        if (it != this->installed_fdevents_.end() && it->second.id == event.id) {
+            invoke_fde(&it->second, event.events);
             break;
         }
     }
     FlushRunQueue();
 }
 
+void RunQueue::push(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.push_back(std::move(fn));
+}
+
+std::optional<std::function<void()>> RunQueue::pop() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (queue_.empty()) {
+        return std::nullopt;
+    }
+    std::function<void()> fn = std::move(queue_.front());
+    queue_.pop_front();
+    return fn;
+}
+
 void fdevent_context::FlushRunQueue() {
     // We need to be careful around reentrancy here, since a function we call can queue up another
     // function.
-    while (true) {
-        std::function<void()> fn;
-        {
-            std::lock_guard<std::mutex> lock(this->run_queue_mutex_);
-            if (this->run_queue_.empty()) {
-                break;
-            }
-            fn = std::move(this->run_queue_.front());
-            this->run_queue_.pop_front();
-        }
-        fn();
+    while (std::optional<std::function<void()>> fn = run_queue_.pop()) {
+        (*fn)();
     }
 }
 
@@ -185,11 +189,7 @@ void fdevent_context::CheckLooperThread() const {
 }
 
 void fdevent_context::Run(std::function<void()> fn) {
-    {
-        std::lock_guard<std::mutex> lock(run_queue_mutex_);
-        run_queue_.push_back(std::move(fn));
-    }
-
+    run_queue_.push(std::move(fn));
     Interrupt();
 }
 

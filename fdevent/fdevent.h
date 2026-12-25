@@ -27,7 +27,6 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <variant>
 #include <vector>
 
@@ -35,6 +34,7 @@
 #include <android-base/threads.h>
 
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 
 // Events that may be observed
 #define FDE_READ 0x0001
@@ -50,14 +50,12 @@ typedef void (*fd_func2)(struct fdevent* fde, unsigned events, void* userdata);
 void invoke_fde(struct fdevent* fde, unsigned events);
 std::string dump_fde(const fdevent* fde);
 
-struct fdevent_event {
-    fdevent* fde;
-    unsigned events;
-    fdevent_event(fdevent* pfde, unsigned ev) : fde(pfde), events(ev) {}
-};
+struct ADB_OWNER fdevent final {
+    fdevent() = default;
+    fdevent(const fdevent&) = delete;
+    fdevent& operator=(const fdevent&) = delete;
 
-struct fdevent final {
-    uint64_t id;
+    uint64_t id = 0;
 
     unique_fd fd;
 
@@ -67,6 +65,31 @@ struct fdevent final {
 
     std::variant<fd_func, fd_func2> func;
     void* arg = nullptr;
+};
+
+// An event that a poll returned. Names its fdevent by fd and id, not by address: an earlier handler
+// may have destroyed it, and a new one may live at the same address.
+struct fdevent_event {
+    int fd = -1;
+    uint64_t id = 0;
+    unsigned events = 0;
+    __unsafe fdevent_event(const fdevent* fde, unsigned ev)
+        : fd(fde->fd.get()), id(fde->id), events(ev) {}
+};
+
+// The functions waiting to run on the looper. The one part of an fdevent_context that other
+// threads touch, so it has the lock.
+class RunQueue {
+  public:
+    // Trusted: a std::function may hold anything, including state its caller keeps using. As
+    // before, whoever calls fdevent_run_on_looper answers for what the function captures.
+    __unsafe void push(std::function<void()> fn);
+    // The oldest function, or nullopt when there is none.
+    __unsafe std::optional<std::function<void()>> pop();
+
+  private:
+    std::mutex mutex_;
+    std::deque<std::function<void()>> queue_ GUARDED_BY(mutex_);
 };
 
 struct fdevent_context {
@@ -103,7 +126,7 @@ struct fdevent_context {
 
   private:
     // Run all pending functions enqueued via Run().
-    void FlushRunQueue() EXCLUDES(run_queue_mutex_);
+    void FlushRunQueue();
 
   public:
     // Loop until TerminateLoop is called, handling events.
@@ -134,10 +157,7 @@ struct fdevent_context {
 
   private:
     uint64_t fdevent_id_ = 0;
-    std::mutex run_queue_mutex_;
-    std::deque<std::function<void()>> run_queue_ GUARDED_BY(run_queue_mutex_);
-
-    std::set<fdevent*> fdevent_set_;
+    RunQueue run_queue_;
 };
 
 // Backwards compatibility shims that forward to the global fdevent_context.
