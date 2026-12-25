@@ -45,3 +45,28 @@
 #else
 #define ADB_OWNER
 #endif
+
+// A raw pointer stored in an object, and the promise that goes with it: the checker does not follow
+// it, so the code that stores and clears it must keep it valid. Reads and writes like a T*.
+template <typename T>
+class ADB_OWNER UncheckedPtr {
+  public:
+    constexpr UncheckedPtr() = default;
+    __unsafe constexpr UncheckedPtr(T* ptr) : ptr_(ptr) {}
+    __unsafe constexpr UncheckedPtr(const UncheckedPtr& other) : ptr_(other.ptr_) {}
+    __unsafe constexpr void operator=(const UncheckedPtr& other) { ptr_ = other.ptr_; }
+    __unsafe constexpr void operator=(T* ptr) { ptr_ = ptr; }
+
+#ifndef __SAFE_CXX__  // Checked code writes get(), so that each unchecked read shows.
+    constexpr operator T*() const { return ptr_; }
+#endif
+    __unsafe friend constexpr bool operator==(const UncheckedPtr& a, const UncheckedPtr& b) {
+        return a.ptr_ == b.ptr_;
+    }
+
+    __unsafe constexpr T* get() const ADB_LIFETIMEBOUND { return ptr_; }
+    __unsafe constexpr T* operator->() const ADB_LIFETIMEBOUND { return ptr_; }
+
+  private:
+    T* ptr_ = nullptr;
+};
