@@ -87,8 +87,8 @@ int errno_to_wire(int error) {
 }
 
 int errno_from_wire(int error) {
-    auto it = host_to_wire.find(error);
-    if (it == host_to_wire.end()) {
+    auto it = wire_to_host.find(error);
+    if (it == wire_to_host.end()) {
         LOG(ERROR) << "failed to convert errno " << error << " from wire";
         return EIO;
     }
