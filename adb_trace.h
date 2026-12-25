@@ -22,6 +22,8 @@
 #include <android-base/logging.h>
 #include <android-base/stringprintf.h>
 
+#include "safe_cxx.h"
+
 /* IMPORTANT: if you change the following list, don't
  * forget to update the corresponding 'tags' table in
  * the setup_trace_mask() function implemented in adb_trace.cpp.
@@ -46,8 +48,15 @@ enum AdbTrace {
     NUM_TRACES,
 };
 
+#ifdef __SAFE_CXX__
+// The mask and the severities are plain globals, which checked code may not read. This does.
+__unsafe bool adb_trace_is_on(AdbTrace tag, android::base::LogSeverity severity);
+#define ADB_TRACE_IS_ON(TAG, SEVERITY) adb_trace_is_on(TAG, SEVERITY)
+#else
+bool adb_trace_is_on(AdbTrace tag, android::base::LogSeverity severity);
 #define ADB_TRACE_IS_ON(TAG, SEVERITY) \
     (((adb_trace_mask & (1 << (TAG))) != 0) && (SEVERITY >= adb_trace_severity[TAG]))
+#endif
 
 #define VLOG(TAG)                                              \
     if (LIKELY(!ADB_TRACE_IS_ON(TAG, android::base::VERBOSE))) \
@@ -79,8 +88,10 @@ enum AdbTrace {
     else                                                       \
         LOG(ERROR)
 
+#ifndef __SAFE_CXX__
 extern int adb_trace_mask;
 extern android::base::LogSeverity adb_trace_severity[NUM_TRACES];
+#endif
 void adb_trace_init(char**);
 // TODO this method is only used for keygen command. We should output the key
 // differently and remove this method.

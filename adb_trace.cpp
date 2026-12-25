@@ -90,6 +90,10 @@ void start_device_log() {
 int adb_trace_mask;
 android::base::LogSeverity adb_trace_severity[NUM_TRACES];
 
+bool adb_trace_is_on(AdbTrace tag, android::base::LogSeverity severity) {
+    return (adb_trace_mask & (1 << tag)) != 0 && severity >= adb_trace_severity[tag];
+}
+
 std::string get_trace_setting() {
 #if ADB_HOST || !defined(__ANDROID__)
     const char* setting = getenv("ADB_TRACE");

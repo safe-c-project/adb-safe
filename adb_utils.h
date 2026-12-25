@@ -28,6 +28,7 @@
 
 #include "adb.h"
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 
 void close_stdin();
 
@@ -108,18 +109,20 @@ inline std::string_view StripTrailingNulls(std::string_view str) {
 }
 
 // Base-10 stroll on a string_view.
+// Trusted: from_chars takes a pointer range, here all of |str|, and returns a pointer into it.
 template <typename T>
-inline bool ParseUint(T* result, std::string_view str, std::string_view* remaining = nullptr) {
+__unsafe inline bool ParseUint(T* result, std::string_view str, std::string_view* remaining = nullptr) {
+    const char* const end = str.data() + str.size();
     T value;
-    const auto res = std::from_chars(str.begin(), str.end(), value);
+    const auto res = std::from_chars(str.data(), end, value);
     if (res.ec != std::errc{}) {
         return false;
     }
-    if (res.ptr != str.end() && !remaining) {
+    if (res.ptr != end && !remaining) {
         return false;
     }
     if (remaining) {
-        *remaining = std::string_view(res.ptr, str.end() - res.ptr);
+        *remaining = std::string_view(res.ptr, end - res.ptr);
     }
     *result = value;
     return true;

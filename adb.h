@@ -26,29 +26,12 @@
 
 #include <android-base/macros.h>
 
+#include "adb_protocol.h"
 #include "adb_trace.h"
 #include "fdevent/fdevent.h"
 #include "socket.h"
 #include "types.h"
 
-constexpr size_t MAX_PAYLOAD_V1 = 4 * 1024;
-constexpr size_t MAX_PAYLOAD = 1024 * 1024;
-
-// When delayed acks are supported, the initial number of unacknowledged bytes we're willing to
-// receive on a socket before the other side should block.
-constexpr size_t INITIAL_DELAYED_ACK_BYTES = 32 * 1024 * 1024;
-
-constexpr size_t LINUX_MAX_SOCKET_SIZE = 4194304;
-
-#define A_SYNC 0x434e5953
-#define A_CNXN 0x4e584e43
-#define A_OPEN 0x4e45504f
-#define A_OKAY 0x59414b4f
-#define A_CLSE 0x45534c43
-#define A_WRTE 0x45545257
-#define A_AUTH 0x48545541
-#define A_STLS 0x534C5453
-std::string command_to_string(uint32_t cmd);
 
 // ADB protocol version.
 // Version revision:
