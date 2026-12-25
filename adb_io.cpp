@@ -25,6 +25,8 @@
 #include <sys/un.h>
 #endif
 
+#include <array>
+#include <span>
 #include <thread>
 
 #include <android-base/stringprintf.h>
@@ -32,6 +34,14 @@
 #include "adb.h"
 #include "adb_trace.h"
 #include "adb_utils.h"
+
+int ReadFd(borrowed_fd fd, std::span<char> buf) {
+    return adb_read(fd, buf.data(), buf.size());
+}
+
+int WriteFd(borrowed_fd fd, std::span<const char> buf) {
+    return adb_write(fd, buf.data(), buf.size());
+}
 
 bool SendProtocolString(borrowed_fd fd, std::string_view s) {
     unsigned int length = s.size();
@@ -47,17 +57,14 @@ bool SendProtocolString(borrowed_fd fd, std::string_view s) {
 }
 
 bool ReadProtocolString(borrowed_fd fd, std::string* s, std::string* error) {
-    char buf[5];
-    if (!ReadFdExactly(fd, buf, 4)) {
+    std::array<char, 4> buf{};
+    if (!ReadFdExactly(fd, buf)) {
         *error = perror_str("protocol fault (couldn't read status length)");
         return false;
     }
-    buf[4] = 0;
-
     // Exactly four hex digits. strtoul also takes a sign, spaces and "0x", and "-001" is ULONG_MAX.
     unsigned long len = 0;
-    for (int i = 0; i < 4; ++i) {
-        const unsigned char c = buf[i];
+    for (const unsigned char c : buf) {
         if (!isxdigit(c)) {
             *error = "protocol fault (bad status length)";
             return false;
@@ -65,7 +72,7 @@ bool ReadProtocolString(borrowed_fd fd, std::string* s, std::string* error) {
         len = len * 16 + (isdigit(c) ? c - '0' : (tolower(c) - 'a') + 10);
     }
     s->resize(len, '\0');
-    if (!ReadFdExactly(fd, &(*s)[0], len)) {
+    if (!ReadFdExactly(fd, std::span<char>(*s))) {
         *error = perror_str("protocol fault (couldn't read status message)");
         return false;
     }
@@ -74,27 +81,23 @@ bool ReadProtocolString(borrowed_fd fd, std::string* s, std::string* error) {
 }
 
 bool SendOkay(borrowed_fd fd) {
-    return WriteFdExactly(fd, "OKAY", 4);
+    return WriteFdExactly(fd, std::string("OKAY"));
 }
 
 bool SendFail(borrowed_fd fd, std::string_view reason) {
-    return WriteFdExactly(fd, "FAIL", 4) && SendProtocolString(fd, reason);
+    return WriteFdExactly(fd, std::string("FAIL")) && SendProtocolString(fd, reason);
 }
 
-bool ReadFdExactly(borrowed_fd fd, void* buf, size_t len) {
-    char* p = reinterpret_cast<char*>(buf);
-
-    size_t len0 = len;
-
-    DLOG(RWX) << android::base::StringPrintf("readx: fd=%d wanted=%zu", fd.get(), len);
-    while (len > 0) {
-        int r = adb_read(fd, p, len);
+bool ReadFdExactly(borrowed_fd fd, std::span<char> buf) {
+    DLOG(RWX) << android::base::StringPrintf("readx: fd=%d wanted=%zu", fd.get(), buf.size());
+    size_t got = 0;
+    while (got < buf.size()) {
+        int r = ReadFd(fd, buf.subspan(got));
         if (r > 0) {
-            len -= r;
-            p += r;
+            got += r;
         } else if (r == -1) {
             DLOG(RWX) << android::base::StringPrintf("readx: fd=%d error %d: %s", fd.get(), errno,
-                                                     strerror(errno));
+                                                     errno_str().c_str());
             return false;
         } else {
             DLOG(RWX) << android::base::StringPrintf("readx: fd=%d disconnected", fd.get());
@@ -103,24 +106,21 @@ bool ReadFdExactly(borrowed_fd fd, void* buf, size_t len) {
         }
     }
 
-    DLOG(RWX) << "readx: fd=" << fd.get() << " wanted=" << len0 << " got=" << (len0 - len) << " "
-              << dump_hex(reinterpret_cast<const unsigned char*>(buf), len0);
+    DLOG(RWX) << "readx: fd=" << fd.get() << " wanted=" << buf.size() << " got=" << got << " "
+              << dump_hex(buf);
 
     return true;
 }
 
-bool WriteFdExactly(borrowed_fd fd, const void* buf, size_t len) {
-    const char* p = reinterpret_cast<const char*>(buf);
-    int r;
+bool WriteFdExactly(borrowed_fd fd, std::span<const char> buf) {
+    DLOG(RWX) << "writex: fd=" << fd.get() << " len=" << buf.size() << " " << dump_hex(buf);
 
-    DLOG(RWX) << "writex: fd=" << fd.get() << " len=" << len << " "
-              << dump_hex(reinterpret_cast<const unsigned char*>(buf), len);
-
-    while (len > 0) {
-        r = adb_write(fd, p, len);
+    size_t sent = 0;
+    while (sent < buf.size()) {
+        int r = WriteFd(fd, buf.subspan(sent));
         if (r == -1) {
             DLOG(RWX) << android::base::StringPrintf("writex: fd=%d error %d: %s", fd.get(), errno,
-                                                     strerror(errno));
+                                                     errno_str().c_str());
             if (errno == EAGAIN) {
                 std::this_thread::yield();
                 continue;
@@ -132,40 +132,24 @@ bool WriteFdExactly(borrowed_fd fd, const void* buf, size_t len) {
                 return false;
             }
         } else {
-            len -= r;
-            p += r;
+            sent += r;
         }
     }
     return true;
 }
 
-bool WriteFdExactly(borrowed_fd fd, const char* str) {
-    return WriteFdExactly(fd, str, strlen(str));
-}
-
 bool WriteFdExactly(borrowed_fd fd, const std::string& str) {
-    return WriteFdExactly(fd, str.c_str(), str.size());
-}
-
-bool WriteFdFmt(borrowed_fd fd, const char* fmt, ...) {
-    std::string str;
-
-    va_list ap;
-    va_start(ap, fmt);
-    android::base::StringAppendV(&str, fmt, ap);
-    va_end(ap);
-
-    return WriteFdExactly(fd, str);
+    return WriteFdExactly(fd, std::span<const char>(str));
 }
 
 bool ReadOrderlyShutdown(borrowed_fd fd) {
-    char buf[16];
+    std::array<char, 16> buf{};
 
     // Only call this function if you're sure that the peer does
     // orderly/graceful shutdown of the socket, closing the socket so that
     // adb_read() will return 0. If the peer keeps the socket open, adb_read()
     // will never return.
-    int result = adb_read(fd, buf, sizeof(buf));
+    int result = ReadFd(fd, buf);
     if (result == -1) {
         // If errno is EAGAIN, that means this function was called on a
         // nonblocking socket and it would have blocked (which would be bad
@@ -189,7 +173,7 @@ bool ReadOrderlyShutdown(borrowed_fd fd) {
         // we don't know how long that would take, but we do know that the
         // caller wants to close the socket soon.
         DLOG(RWX) << "ReadOrderlyShutdown(" << fd.get() << ") unexpectedly read "
-                  << dump_hex(buf, result);
+                  << dump_hex(std::span<const char>(buf).first(result));
         // Shutdown the socket to prevent the caller from reading or writing to
         // it which doesn't make sense if we just read and discarded some data.
         adb_shutdown(fd);

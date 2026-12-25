@@ -17,12 +17,22 @@
 #ifndef ADB_IO_H
 #define ADB_IO_H
 
+#include <stdarg.h>
+#include <string.h>
 #include <sys/types.h>
 
+#include <span>
 #include <string>
 #include <string_view>
 
+#include <android-base/stringprintf.h>
+
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
+
+// adb_read and adb_write on a span, which carries its own length.
+__unsafe int ReadFd(borrowed_fd fd, std::span<char> buf);
+__unsafe int WriteFd(borrowed_fd fd, std::span<const char> buf);
 
 // Sends the protocol "OKAY" message.
 bool SendOkay(borrowed_fd fd);
@@ -42,7 +52,10 @@ bool ReadProtocolString(borrowed_fd fd, std::string* s, std::string* error);
 // were read. If EOF was found, errno will be set to 0.
 //
 // If this function fails, the contents of buf are undefined.
-bool ReadFdExactly(borrowed_fd fd, void* buf, size_t len);
+bool ReadFdExactly(borrowed_fd fd, std::span<char> buf);
+__unsafe inline bool ReadFdExactly(borrowed_fd fd, void* buf, size_t len) {
+    return ReadFdExactly(fd, std::span<char>(static_cast<char*>(buf), len));
+}
 
 // Given a client socket, wait for orderly/graceful shutdown. Call this:
 //
@@ -67,12 +80,31 @@ bool ReadOrderlyShutdown(borrowed_fd fd);
 // Returns false if there is an error or if the fd was closed before the write
 // completed. If the other end of the fd (such as in a socket, pipe, or fifo),
 // is closed, errno will be set to 0.
-bool WriteFdExactly(borrowed_fd fd, const void* buf, size_t len);
+bool WriteFdExactly(borrowed_fd fd, std::span<const char> buf);
+__unsafe inline bool WriteFdExactly(borrowed_fd fd, const void* buf, size_t len) {
+    return WriteFdExactly(fd, std::span<const char>(static_cast<const char*>(buf), len));
+}
 
 // Same as above, but for strings.
-bool WriteFdExactly(borrowed_fd fd, const char* s);
 bool WriteFdExactly(borrowed_fd fd, const std::string& s);
+__unsafe inline bool WriteFdExactly(borrowed_fd fd, const char* s) {
+    return WriteFdExactly(fd, s, strlen(s));
+}
 
-// Same as above, but formats the string to send.
-bool WriteFdFmt(borrowed_fd fd, const char* fmt, ...) __attribute__((__format__(__printf__, 2, 3)));
+#ifndef __SAFE_CXX__
+// Same as above, but formats the string to send. Checked code cannot define or call a C variadic;
+// it writes a StringPrintf.
+inline bool __attribute__((__format__(__printf__, 2, 3))) WriteFdFmt(borrowed_fd fd,
+                                                                     const char* fmt, ...) {
+    std::string str;
+
+    va_list ap;
+    va_start(ap, fmt);
+    android::base::StringAppendV(&str, fmt, ap);
+    va_end(ap);
+
+    return WriteFdExactly(fd, str);
+}
+#endif
+
 #endif /* ADB_IO_H */
