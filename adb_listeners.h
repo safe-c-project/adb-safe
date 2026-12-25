@@ -38,14 +38,14 @@ enum InstallStatus {
 inline constexpr int INSTALL_LISTENER_NO_REBIND = 1 << 0;
 inline constexpr int INSTALL_LISTENER_DISABLED = 1 << 1;
 
-__unsafe InstallStatus install_listener(const std::string& local_name, const char* connect_to,
-                               atransport* transport, int flags, int* resolved_tcp_port,
+InstallStatus install_listener(const std::string& local_name, const std::string& connect_to,
+                               atransport* ADB_NULLABLE transport, int flags, int* ADB_NULLABLE resolved_tcp_port,
                                std::string* error);
 
-__unsafe std::string format_listeners();
+std::string format_listeners();
 
-__unsafe InstallStatus remove_listener(const char* local_name, atransport* transport);
-__unsafe void remove_all_listeners();
+InstallStatus remove_listener(const std::string& local_name, atransport* transport);
+void remove_all_listeners();
 
 #if ADB_HOST
 void enable_server_sockets();

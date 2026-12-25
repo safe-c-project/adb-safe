@@ -194,7 +194,7 @@ class ProtoBinaryToText : public DefaultStandardStreamsCallback {
 int adb_commandline(int argc, const char** argv);
 
 // Helper retrieval function.
-const std::optional<FeatureSet>& adb_get_feature_set_or_die();
+std::optional<FeatureSet> adb_get_feature_set_or_die();
 
 bool copy_to_file(int inFd, int outFd);
 

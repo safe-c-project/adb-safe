@@ -23,12 +23,14 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include <android-base/parsenetaddress.h>
@@ -49,36 +51,100 @@
 // but we search for emulators on ports [5554, 5555 + ADB_LOCAL_TRANSPORT_MAX].
 // Avoid stomping on their port by restricting the active scanning range.
 // Once emulators self-(re-)register, they'll have to avoid 5601 in their own way.
-static int adb_local_transport_max_port = DEFAULT_ADB_LOCAL_TRANSPORT_PORT + 16 * 2 - 1;
+static std::atomic<int> adb_local_transport_max_port = DEFAULT_ADB_LOCAL_TRANSPORT_PORT + 16 * 2 - 1;
 
 static void adb_local_transport_max_port_env_override() {
-    const char* env_max_s = getenv("ADB_LOCAL_TRANSPORT_MAX_PORT");
-    if (env_max_s != nullptr) {
-        size_t env_max;
-        if (ParseUint(&env_max, env_max_s, nullptr) && env_max < 65536) {
+    std::optional<std::string> env_max_s = get_env("ADB_LOCAL_TRANSPORT_MAX_PORT");
+    if (env_max_s) {
+        size_t env_max = 0;
+        if (ParseUint(out_param(env_max), *env_max_s) && env_max < 65536) {
             // < DEFAULT_ADB_LOCAL_TRANSPORT_PORT harmlessly mimics ADB_EMU=0
             adb_local_transport_max_port = env_max;
             DLOG(TRANSPORT) << android::base::StringPrintf(
                     "transport: ADB_LOCAL_TRANSPORT_MAX_PORT read as %d",
-                    adb_local_transport_max_port);
+                    adb_local_transport_max_port.load());
         } else {
             DLOG(TRANSPORT) << android::base::StringPrintf(
                     "transport: ADB_LOCAL_TRANSPORT_MAX_PORT '%s' invalid or >= 65536, so ignored",
-                    env_max_s);
+                    env_max_s->c_str());
         }
     }
 }
 
-static std::mutex& emulator_transports_lock = *new std::mutex();
-// We keep a map from emulator port to transport.
-// TODO: weak_ptr?
-static std::unordered_map<int, atransport*> emulator_transports
-        [[clang::no_destroy]] GUARDED_BY(emulator_transports_lock);
+// The adb ports of the emulators that have a transport.
+class EmulatorPorts {
+  public:
+    // False if the port is already there.
+    bool add(int port) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (std::ranges::find(ports_, port) != ports_.end()) return false;
+        ports_.push_back(port);
+        return true;
+    }
+
+    void remove(int port) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::erase(ports_, port);
+    }
+
+    bool contains(int port) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::ranges::find(ports_, port) != ports_.end();
+    }
+
+  private:
+    std::mutex mutex_;
+    std::vector<int> ports_ GUARDED_BY(mutex_);
+};
+
+struct RetryPort {
+    int port = 0;
+    uint32_t retry_count = 0;
+};
+
+// Retry emulators just kicked.
+class RetryQueue {
+  public:
+    void push(RetryPort port) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ports_.push_back(port);
+        cond_.notify_one();
+    }
+
+    // Waits until there is at least one port, and takes them all.
+    std::vector<RetryPort> take() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (ports_.empty()) {
+            cond_.wait(lock);
+        }
+        std::vector<RetryPort> ports = std::move(ports_);
+        ports_.clear();
+        return ports;
+    }
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable cond_;
+    std::vector<RetryPort> ports_ GUARDED_BY(mutex_);
+};
+
+// Both are leaked on purpose: detached threads use them until the process ends.
+class __unsafe EmulatorState {
+  public:
+    __unsafe static EmulatorPorts& ports() {
+        static auto& ports = *new EmulatorPorts();
+        return ports;
+    }
+    __unsafe static RetryQueue& retries() {
+        static auto& retries = *new RetryQueue();
+        return retries;
+    }
+};
 
 bool connect_emulator(int port) {
     CHECK_NOT_LOOPER_THREAD();
     std::string dummy;
-    return connect_emulator_arbitrary_ports(port - 1, port, &dummy) == 0;
+    return connect_emulator_arbitrary_ports(port - 1, port, out_param(dummy)) == 0;
 }
 
 void init_socket_transport_tcp(atransport* t, unique_fd fd) {
@@ -94,9 +160,8 @@ void connect_device(const std::string& address, std::string* response) {
     }
 
     DLOG(TRANSPORT) << android::base::StringPrintf("connection requested to '%s'", address.c_str());
-    unique_fd fd;
-    int port = 0;  // Read as the default port of a "vsock:cid" address.
-    std::string transport_name, prefix_addr;
+    SocketConnection connection;
+    std::string prefix_addr;
 
     // If address does not match any socket type, it should default to TCP.
     if (address.starts_with("vsock:") || address.starts_with("localfilesystem:")) {
@@ -105,8 +170,9 @@ void connect_device(const std::string& address, std::string* response) {
         prefix_addr = "tcp:" + address;
     }
 
-    socket_spec_connect(&fd, prefix_addr, &port, &transport_name, response);
-    if (fd.get() == -1) {
+    socket_spec_connect(connection, prefix_addr, *response);
+    const std::string transport_name = connection.transport_name;
+    if (connection.fd.get() == -1) {
         return;
     }
     auto reconnect = [prefix_addr](atransport* t) {
@@ -114,25 +180,23 @@ void connect_device(const std::string& address, std::string* response) {
             return ReconnectResult::Abort;
         }
         std::string response;
-        unique_fd fd;
-        int port = 0;
-        std::string serial;
-        socket_spec_connect(&fd, prefix_addr, &port, &serial, &response);
-        if (fd == -1) {
-            LOG(INFO) << "reconnect " << serial << " failed: " << response;
+        SocketConnection connection;
+        socket_spec_connect(connection, prefix_addr, response);
+        if (connection.fd == -1) {
+            LOG(INFO) << "reconnect " << connection.transport_name << " failed: " << response;
             return ReconnectResult::Retry;
         }
         // This invokes the part of register_socket_transport() that needs to be
         // invoked if the atransport* has already been setup. This eventually
         // calls atransport->SetConnection() with a newly created Connection*
         // that will in turn send the CNXN packet.
-        init_socket_transport_tcp(t, std::move(fd));
+        init_socket_transport_tcp(t, std::move(connection.fd));
         return ReconnectResult::Success;
     };
 
-    int error;
-    if (!register_socket_transport(std::move(fd), transport_name, port, false, std::move(reconnect),
-                                   false, &error)) {
+    int error = 0;
+    if (!register_socket_transport(std::move(connection.fd), transport_name, connection.port, false,
+                                   std::move(reconnect), false, out_param(error))) {
         if (error == EALREADY) {
             *response =
                     android::base::StringPrintf("already connected to %s", transport_name.c_str());
@@ -153,14 +217,14 @@ int connect_emulator_arbitrary_ports(int console_port, int adb_port, std::string
 
     unique_fd fd;
 
-    if (find_emulator_transport_by_adb_port(adb_port) != nullptr ||
-        find_emulator_transport_by_console_port(console_port) != nullptr) {
+    if (emulator_on_adb_port(adb_port) ||
+        emulator_on_console_port(console_port)) {
         return -1;
     }
 
-    const char* host = getenv("ADBHOST");
+    std::optional<std::string> host = get_env("ADBHOST");
     if (host) {
-        fd.reset(network_connect(host, adb_port, SOCK_STREAM, 0, error));
+        fd.reset(network_connect(*host, adb_port, SOCK_STREAM, 0, error));
     }
 
     if (fd < 0) {
@@ -194,29 +258,12 @@ static void PollAllLocalPortsForEmulator() {
 static constexpr uint32_t LOCAL_PORT_RETRY_COUNT = 60;
 static constexpr auto LOCAL_PORT_RETRY_INTERVAL = 1s;
 
-struct RetryPort {
-    int port;
-    uint32_t retry_count;
-};
-
-// Retry emulators just kicked.
-static std::vector<RetryPort>& retry_ports = *new std::vector<RetryPort>;
-std::mutex& retry_ports_lock = *new std::mutex;
-std::condition_variable& retry_ports_cond = *new std::condition_variable;
-
-static void client_socket_thread(std::string_view) {
+static void client_socket_thread() {
     adb_thread_setname("emulator_scanner");
     PollAllLocalPortsForEmulator();
     while (true) {
-        std::vector<RetryPort> ports;
         // Collect retry ports.
-        {
-            std::unique_lock<std::mutex> lock(retry_ports_lock);
-            while (retry_ports.empty()) {
-                retry_ports_cond.wait(lock);
-            }
-            retry_ports.swap(ports);
-        }
+        std::vector<RetryPort> ports = EmulatorState::retries().take();
         // Sleep here instead of the end of loop, because if we immediately try to reconnect
         // the emulator just kicked, the adbd on the emulator may not have time to remove the
         // just kicked transport.
@@ -239,17 +286,21 @@ static void client_socket_thread(std::string_view) {
         }
 
         // Copy back left retry ports.
-        {
-            std::unique_lock<std::mutex> lock(retry_ports_lock);
-            retry_ports.insert(retry_ports.end(), next_ports.begin(), next_ports.end());
+        for (const RetryPort& port : next_ports) {
+            EmulatorState::retries().push(port);
         }
     }
+}
+
+// Trusted: a detached thread. It uses only the leaked EmulatorState.
+__unsafe static void start_scanner_thread() {
+    std::thread(client_socket_thread).detach();
 }
 
 void init_emulator_scanner(const std::string& addr) {
     DLOG(TRANSPORT) << "Starting emulator scanner on '" << addr << "'";
     adb_local_transport_max_port_env_override();
-    std::thread(client_socket_thread, addr).detach();
+    start_scanner_thread();
 }
 
 struct EmulatorConnection : public FdConnection {
@@ -258,40 +309,23 @@ struct EmulatorConnection : public FdConnection {
 
     ~EmulatorConnection() {
         DLOG(TRANSPORT) << "remote_close, local_port = " << local_port_;
-        std::unique_lock<std::mutex> lock(retry_ports_lock);
-        RetryPort port;
-        port.port = local_port_;
-        port.retry_count = LOCAL_PORT_RETRY_COUNT;
-        retry_ports.push_back(port);
-        retry_ports_cond.notify_one();
+        EmulatorState::retries().push(RetryPort{local_port_, LOCAL_PORT_RETRY_COUNT});
     }
 
     void Close() override {
-        std::lock_guard<std::mutex> lock(emulator_transports_lock);
-        emulator_transports.erase(local_port_);
+        EmulatorState::ports().remove(local_port_);
         FdConnection::Close();
     }
 
-    int local_port_;
+    const int local_port_ = 0;
 };
 
-/* Only call this function if you already hold emulator_transports_lock. */
-static atransport* find_emulator_transport_by_adb_port_locked(int adb_port)
-        REQUIRES(emulator_transports_lock) {
-    auto it = emulator_transports.find(adb_port);
-    if (it == emulator_transports.end()) {
-        return nullptr;
-    }
-    return it->second;
+bool emulator_on_adb_port(int adb_port) {
+    return EmulatorState::ports().contains(adb_port);
 }
 
-atransport* find_emulator_transport_by_adb_port(int adb_port) {
-    std::lock_guard<std::mutex> lock(emulator_transports_lock);
-    return find_emulator_transport_by_adb_port_locked(adb_port);
-}
-
-atransport* find_emulator_transport_by_console_port(int console_port) {
-    return find_transport(getEmulatorSerialString(console_port).c_str());
+bool emulator_on_console_port(int console_port) {
+    return find_transport(getEmulatorSerialString(console_port).c_str()) != nullptr;
 }
 
 std::string getEmulatorSerialString(int console_port) {
@@ -301,15 +335,10 @@ std::string getEmulatorSerialString(int console_port) {
 int init_socket_transport_emulator(atransport* t, unique_fd fd, int adb_port) {
     auto emulator_connection = std::make_unique<EmulatorConnection>(std::move(fd), adb_port);
     t->SetConnection(std::make_unique<BlockingConnectionAdapter>(std::move(emulator_connection)));
-    std::lock_guard<std::mutex> lock(emulator_transports_lock);
-    atransport* existing_transport = find_emulator_transport_by_adb_port_locked(adb_port);
-    if (existing_transport != nullptr) {
-        DLOG(TRANSPORT) << android::base::StringPrintf(
-                "is_emulator transport for port %d already registered (%p)?", adb_port,
-                existing_transport);
+    if (!EmulatorState::ports().add(adb_port)) {
+        DLOG(TRANSPORT) << "is_emulator transport for port " << adb_port << " already registered?";
         return -1;
     }
-    emulator_transports[adb_port] = t;
 
     return 0;
 }

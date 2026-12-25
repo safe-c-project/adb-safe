@@ -27,7 +27,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#include <condition_variable>
+#include <array>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -45,52 +45,86 @@
 #include "socket_spec.h"
 #include "sysdeps/chrono.h"
 
-static TransportType __adb_transport = kTransportAny;
-static const char* __adb_serial = nullptr;
-static TransportId __adb_transport_id = 0;
+static void print_error(const std::string& message) {
+    fprintf(stderr, "%s\n", message.c_str());
+}
 
-static const char* __adb_server_socket_spec;
-static const char* __adb_client_one_device;
+// Which device the command line asked for.
+struct ClientTarget {
+    TransportType transport = kTransportAny;
+    std::optional<std::string> serial;
+    TransportId transport_id = 0;
+};
+
+// What the command line set, before anything here runs. The strings live as long as the process.
+class __unsafe ClientSettings {
+  public:
+    static inline TransportType transport = kTransportAny;
+    static inline const char* serial = nullptr;
+    static inline TransportId transport_id = 0;
+
+    static inline const char* server_socket_spec = nullptr;
+    static inline const char* one_device = nullptr;
+
+    __unsafe static ClientTarget target() {
+        ClientTarget result;
+        result.transport = transport;
+        if (serial) result.serial = serial;
+        result.transport_id = transport_id;
+        return result;
+    }
+    __unsafe static std::string socket_spec() { return server_socket_spec; }
+    __unsafe static std::optional<std::string> required_device() {
+        if (!one_device) return std::nullopt;
+        return one_device;
+    }
+};
 
 void adb_set_transport(TransportType type, const char* serial, TransportId transport_id) {
-    __adb_transport = type;
-    __adb_serial = serial;
-    __adb_transport_id = transport_id;
+    ClientSettings::transport = type;
+    ClientSettings::serial = serial;
+    ClientSettings::transport_id = transport_id;
 }
 
 void adb_get_transport(TransportType* type, const char** serial, TransportId* transport_id) {
-    if (type) *type = __adb_transport;
-    if (serial) *serial = __adb_serial;
-    if (transport_id) *transport_id = __adb_transport_id;
+    if (type) *type = ClientSettings::transport;
+    if (serial) *serial = ClientSettings::serial;
+    if (transport_id) *transport_id = ClientSettings::transport_id;
 }
 
 void adb_set_socket_spec(const char* socket_spec) {
-    if (__adb_server_socket_spec) {
-        LOG(FATAL) << "attempted to reinitialize adb_server_socket_spec " << socket_spec << " (was " << __adb_server_socket_spec << ")";
+    if (ClientSettings::server_socket_spec) {
+        LOG(FATAL) << "attempted to reinitialize adb_server_socket_spec " << socket_spec << " (was " << ClientSettings::server_socket_spec << ")";
     }
-    __adb_server_socket_spec = socket_spec;
+    ClientSettings::server_socket_spec = socket_spec;
 }
 
 void adb_set_one_device(const char* one_device) {
-    __adb_client_one_device = one_device;
+    ClientSettings::one_device = one_device;
+}
+
+// Trusted: every bit pattern is a TransportId.
+__unsafe static bool read_transport_id(int fd, TransportId& id) {
+    return ReadFdExactly(fd, &id, sizeof(id));
 }
 
 static std::optional<TransportId> switch_socket_transport(int fd, std::string* error) {
-    TransportId result;
+    const ClientTarget target = ClientSettings::target();
+    TransportId result = 0;
     bool read_transport = true;
 
     std::string service;
-    if (__adb_transport_id) {
+    if (target.transport_id) {
         read_transport = false;
         service += "host:transport-id:";
-        service += std::to_string(__adb_transport_id);
-        result = __adb_transport_id;
-    } else if (__adb_serial) {
+        service += std::to_string(target.transport_id);
+        result = target.transport_id;
+    } else if (target.serial) {
         service += "host:tport:serial:";
-        service += __adb_serial;
+        service += *target.serial;
     } else {
-        const char* transport_type = "???";
-        switch (__adb_transport) {
+        std::string transport_type = "???";
+        switch (target.transport) {
           case kTransportUsb:
               transport_type = "usb";
               break;
@@ -121,7 +155,7 @@ static std::optional<TransportId> switch_socket_transport(int fd, std::string* e
     }
 
     if (read_transport) {
-        if (!ReadFdExactly(fd, &result, sizeof(result))) {
+        if (!read_transport_id(fd, result)) {
             *error = "failed to read transport id from server";
             return std::nullopt;
         }
@@ -132,27 +166,31 @@ static std::optional<TransportId> switch_socket_transport(int fd, std::string* e
 }
 
 bool adb_status(borrowed_fd fd, std::string* error) {
-    char buf[5];
-    if (!ReadFdExactly(fd, buf, 4)) {
+    std::array<char, 4> buf{};
+    if (!ReadFdExactly(fd, buf)) {
         *error = perror_str("protocol fault (couldn't read status)");
         return false;
     }
 
-    if (!memcmp(buf, "OKAY", 4)) {
+    const std::string status(buf.begin(), buf.end());
+    if (status == "OKAY") {
         return true;
     }
 
-    if (memcmp(buf, "FAIL", 4)) {
+    if (status != "FAIL") {
         *error = android::base::StringPrintf("protocol fault (status %02x %02x %02x %02x?!)",
                                              buf[0], buf[1], buf[2], buf[3]);
         return false;
     }
 
-    ReadProtocolString(fd, error, error);
+    std::string message;
+    if (ReadProtocolString(fd, out_param(message), error)) {
+        *error = std::move(message);
+    }
     return false;
 }
 
-static int _adb_connect(std::string_view service, TransportId* transport, std::string* error,
+static int _adb_connect(std::string_view service, TransportId* ADB_NULLABLE transport, std::string* error,
                         bool force_switch = false) {
     LOG(DEBUG) << "_adb_connect: " << service;
     if (service.empty() || service.size() > MAX_PAYLOAD) {
@@ -161,12 +199,14 @@ static int _adb_connect(std::string_view service, TransportId* transport, std::s
     }
 
     std::string reason;
-    unique_fd fd;
-    if (!socket_spec_connect(&fd, __adb_server_socket_spec, nullptr, nullptr, &reason)) {
+    const std::string socket_spec = ClientSettings::socket_spec();
+    SocketConnection connection;
+    if (!socket_spec_connect(connection, socket_spec, reason)) {
         *error = android::base::StringPrintf("cannot connect to daemon at %s: %s",
-                                             __adb_server_socket_spec, reason.c_str());
+                                             socket_spec.c_str(), reason.c_str());
         return -2;
     }
+    unique_fd fd = std::move(connection.fd);
 
     if (!service.starts_with("host") || force_switch) {
         std::optional<TransportId> transport_result = switch_socket_transport(fd.get(), error);
@@ -195,34 +235,36 @@ static int _adb_connect(std::string_view service, TransportId* transport, std::s
 bool adb_kill_server() {
     DLOG(ADB) << "adb_kill_server";
     std::string reason;
-    unique_fd fd;
-    if (!socket_spec_connect(&fd, __adb_server_socket_spec, nullptr, nullptr, &reason)) {
-        fprintf(stderr, "cannot connect to daemon at %s: %s\n", __adb_server_socket_spec,
-                reason.c_str());
+    const std::string socket_spec = ClientSettings::socket_spec();
+    SocketConnection connection;
+    if (!socket_spec_connect(connection, socket_spec, reason)) {
+        print_error("cannot connect to daemon at " + socket_spec + ": " + reason);
         return true;
     }
+    unique_fd fd = std::move(connection.fd);
 
     if (!SendProtocolString(fd.get(), "host:kill")) {
-        fprintf(stderr, "error: write failure during connection: %s\n", strerror(errno));
+        print_error("error: write failure during connection: " + errno_str());
         return false;
     }
 
-    char buf[4];
-    if (!ReadFdExactly(fd.get(), buf, 4)) {
-        fprintf(stderr, "error: failed to read response from server\n");
+    std::array<char, 4> buf{};
+    if (!ReadFdExactly(fd.get(), buf)) {
+        print_error("error: failed to read response from server");
         return false;
     }
 
-    if (memcmp(buf, "OKAY", 4) == 0) {
+    const std::string status(buf.begin(), buf.end());
+    if (status == "OKAY") {
         // Nothing to do.
-    } else if (memcmp(buf, "FAIL", 4) == 0) {
+    } else if (status == "FAIL") {
         std::string output, error;
-        if (!ReadProtocolString(fd.get(), &output, &error)) {
-            fprintf(stderr, "error: %s\n", error.c_str());
+        if (!ReadProtocolString(fd.get(), out_param(output), out_param(error))) {
+            print_error("error: " + error);
             return false;
         }
 
-        fprintf(stderr, "error: %s\n", output.c_str());
+        print_error("error: " + output);
         return false;
     }
 
@@ -240,7 +282,7 @@ int adb_connect(std::string_view service, std::string* error) {
 std::optional<std::string> adb_get_server_executable_path() {
     int port;
     std::string error;
-    if (!parse_tcp_socket_spec(__adb_server_socket_spec, nullptr, &port, nullptr, &error)) {
+    if (!parse_tcp_socket_spec(ClientSettings::socket_spec(), nullptr, &port, nullptr, &error)) {
         return {};
     }
 
@@ -248,36 +290,47 @@ std::optional<std::string> adb_get_server_executable_path() {
 }
 #endif
 
+static bool start_server(const std::string& socket_spec, std::string* error) {
+    // On a "one_device_required" system, the server will not start without the "one_device"
+    // parameter. If "--one_device" was not provided (ClientSettings::one_device), we attempt
+    // to find the value from the "-s" parameter (ClientSettings::serial).
+    std::optional<std::string> one_device = ClientSettings::required_device();
+    if (!one_device && is_one_device_mandatory()) {
+        one_device = ClientSettings::target().serial;
+    }
+    if (launch_server(socket_spec.c_str(), one_device ? one_device->c_str() : nullptr)) {
+        print_error("* failed to start daemon");
+        // launch_server() has already printed detailed error info, so just
+        // return a generic error string about the overall adb_connect()
+        // that the caller requested.
+        *error = "cannot connect to daemon";
+        return false;
+    }
+    print_error("* daemon started successfully");
+    // The server will wait until it detects all of its connected devices before acking.
+    // Return to _adb_connect.
+    return true;
+}
+
+// Trusted: sscanf writes one int.
+__unsafe static std::optional<int> parse_version(const std::string& version_string) {
+    int version;
+    if (sscanf(version_string.c_str(), "%04x", &version) != 1) return std::nullopt;
+    return version;
+}
+
 static bool __adb_check_server_version(std::string* error) {
     unique_fd fd(_adb_connect("host:version", nullptr, error));
 
-    bool local = is_local_socket_spec(__adb_server_socket_spec);
+    const std::string socket_spec = ClientSettings::socket_spec();
+    bool local = is_local_socket_spec(socket_spec);
     if (fd == -2 && !local) {
-        fprintf(stderr, "* cannot start server on remote host\n");
+        print_error("* cannot start server on remote host");
         // error is the original network connection error
         return false;
     } else if (fd == -2) {
-        fprintf(stderr, "* daemon not running; starting now at %s\n", __adb_server_socket_spec);
-    start_server:
-        // On a "one_device_required" system, the server will not start without the "one_device"
-        // parameter. If "--one_device" was not provided (__adb_client_one_device), we attempt
-        // to find the value from the "-s" parameter (__adb_serial).
-        const char* one_device = __adb_client_one_device;
-        if (!one_device && __adb_serial && is_one_device_mandatory()) {
-            one_device = __adb_serial;
-        }
-        if (launch_server(__adb_server_socket_spec, one_device)) {
-            fprintf(stderr, "* failed to start daemon\n");
-            // launch_server() has already printed detailed error info, so just
-            // return a generic error string about the overall adb_connect()
-            // that the caller requested.
-            *error = "cannot connect to daemon";
-            return false;
-        } else {
-            fprintf(stderr, "* daemon started successfully\n");
-        }
-        // The server will wait until it detects all of its connected devices before acking.
-        // Fall through to _adb_connect.
+        print_error("* daemon not running; starting now at " + socket_spec);
+        return start_server(socket_spec, error);
     } else {
         // If a server is already running, check its version matches.
         int version = 0;
@@ -285,13 +338,15 @@ static bool __adb_check_server_version(std::string* error) {
         // If we have a file descriptor, then parse version result.
         if (fd >= 0) {
             std::string version_string;
-            if (!ReadProtocolString(fd, &version_string, error)) {
+            if (!ReadProtocolString(fd, out_param(version_string), error)) {
                 return false;
             }
 
             ReadOrderlyShutdown(fd);
 
-            if (sscanf(&version_string[0], "%04x", &version) != 1) {
+            if (std::optional<int> parsed = parse_version(version_string)) {
+                version = *parsed;
+            } else {
                 *error = android::base::StringPrintf("cannot parse version string: %s",
                                                      version_string.c_str());
                 return false;
@@ -327,30 +382,36 @@ static bool __adb_check_server_version(std::string* error) {
             }
 #endif
 
-            fprintf(stderr, "adb server version (%d) doesn't match this client (%d); killing...\n",
-                    version, ADB_SERVER_VERSION);
+            print_error(android::base::StringPrintf(
+                    "adb server version (%d) doesn't match this client (%d); killing...", version,
+                    ADB_SERVER_VERSION));
             adb_kill_server();
-            goto start_server;
+            return start_server(socket_spec, error);
         }
     }
 
     return true;
 }
 
-bool adb_check_server_version(std::string* error) {
-    // Only check the version once per process, since this isn't atomic anyway.
-    static std::once_flag once;
-    static bool result;
-    static std::string* err;
-    std::call_once(once, []() {
-        err = new std::string();
-        result = __adb_check_server_version(err);
-    });
-    *error = *err;
+struct ServerVersionCheck {
+    bool ok = false;
+    std::string error;
+};
+
+static ServerVersionCheck check_server_version() {
+    ServerVersionCheck result;
+    result.ok = __adb_check_server_version(out_param(result.error));
     return result;
 }
 
-int adb_connect(TransportId* transport, std::string_view service, std::string* error,
+bool adb_check_server_version(std::string* error) {
+    // Only check the version once per process, since this isn't atomic anyway.
+    static const ServerVersionCheck result [[clang::no_destroy]] = check_server_version();
+    *error = result.error;
+    return result.ok;
+}
+
+int adb_connect(TransportId* ADB_NULLABLE transport, std::string_view service, std::string* error,
                 bool force_switch_device) {
     LOG(DEBUG) << "adb_connect: service: " << service;
 
@@ -368,7 +429,7 @@ int adb_connect(TransportId* transport, std::string_view service, std::string* e
     if (fd == -1) {
         DLOG(ADB) << android::base::StringPrintf("_adb_connect error: %s", error->c_str());
     } else if(fd == -2) {
-        fprintf(stderr, "* daemon still not running\n");
+        print_error("* daemon still not running");
     }
     DLOG(ADB) << android::base::StringPrintf("adb_connect: return fd %d", fd.get());
 
@@ -377,14 +438,14 @@ int adb_connect(TransportId* transport, std::string_view service, std::string* e
 
 bool adb_command(const std::string& service) {
     std::string error;
-    unique_fd fd(adb_connect(service, &error));
+    unique_fd fd(adb_connect(service, out_param(error)));
     if (fd < 0) {
-        fprintf(stderr, "error: %s\n", error.c_str());
+        print_error("error: " + error);
         return false;
     }
 
-    if (!adb_status(fd.get(), &error)) {
-        fprintf(stderr, "error: %s\n", error.c_str());
+    if (!adb_status(fd.get(), out_param(error))) {
+        print_error("error: " + error);
         return false;
     }
 
@@ -410,30 +471,43 @@ bool adb_query(const std::string& service, std::string* result, std::string* err
 }
 
 std::string format_host_command(const char* command) {
-    if (__adb_transport_id) {
-        return android::base::StringPrintf("host-transport-id:%" PRIu64 ":%s", __adb_transport_id,
+    const ClientTarget target = ClientSettings::target();
+    if (target.transport_id) {
+        return android::base::StringPrintf("host-transport-id:%" PRIu64 ":%s", target.transport_id,
                                            command);
-    } else if (__adb_serial) {
-        return android::base::StringPrintf("host-serial:%s:%s", __adb_serial, command);
+    } else if (target.serial) {
+        return android::base::StringPrintf("host-serial:%s:%s", target.serial->c_str(), command);
     }
 
     const char* prefix = "host";
-    if (__adb_transport == kTransportUsb) {
+    if (target.transport == kTransportUsb) {
         prefix = "host-usb";
-    } else if (__adb_transport == kTransportLocal) {
+    } else if (target.transport == kTransportLocal) {
         prefix = "host-local";
     }
     return android::base::StringPrintf("%s:%s", prefix, command);
 }
 
-const std::optional<FeatureSet>& adb_get_feature_set(std::string* error) {
-    static std::mutex feature_mutex [[clang::no_destroy]];
-    static std::optional<FeatureSet> features [[clang::no_destroy]];
-    std::lock_guard<std::mutex> lock(feature_mutex);
+// The features of the current preferred transport, once they have been asked for.
+class __unsafe FeatureCache {
+  public:
+    __unsafe static std::mutex& mutex() {
+        static auto& mutex = *new std::mutex();
+        return mutex;
+    }
+    __unsafe static std::optional<FeatureSet>& features() REQUIRES(mutex()) {
+        static auto& features = *new std::optional<FeatureSet>();
+        return features;
+    }
+};
+
+std::optional<FeatureSet> adb_get_feature_set(std::string* ADB_NULLABLE error) {
+    std::lock_guard<std::mutex> lock(FeatureCache::mutex());
+    std::optional<FeatureSet>& features = FeatureCache::features();
     if (!features) {
         std::string result;
         std::string err;
-        if (adb_query(format_host_command("features"), &result, &err)) {
+        if (adb_query(format_host_command("features"), out_param(result), out_param(err))) {
             features = StringToFeatureSet(result);
         } else {
             if (error) {
@@ -444,32 +518,3 @@ const std::optional<FeatureSet>& adb_get_feature_set(std::string* error) {
     return features;
 }
 
-[[noreturn]] static void error_exit_va(int error, const char* fmt, va_list va) {
-    fflush(stdout);
-    fprintf(stderr, "%s: ", android::base::Basename(android::base::GetExecutablePath()).c_str());
-
-    vfprintf(stderr, fmt, va);
-
-    if (error != 0) {
-        fprintf(stderr, ": %s", strerror(error));
-    }
-
-    putc('\n', stderr);
-    fflush(stderr);
-
-    exit(EXIT_FAILURE);
-}
-
-void error_exit(const char* fmt, ...) {
-    va_list va;
-    va_start(va, fmt);
-    error_exit_va(0, fmt, va);
-    va_end(va);
-}
-
-void perror_exit(const char* fmt, ...) {
-    va_list va;
-    va_start(va, fmt);
-    error_exit_va(errno, fmt, va);
-    va_end(va);
-}

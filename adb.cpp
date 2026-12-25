@@ -110,18 +110,6 @@ __unsafe static std::string_view payload_view(
     return std::string_view(payload.data(), payload.size());
 }
 
-__unsafe static void payload_assign(apacket::payload_type& payload, std::span<const char> bytes) {
-    payload.assign(bytes.begin(), bytes.end());
-}
-
-#if ADB_HOST
-// send_auth_response takes pointer + length.
-__unsafe static void send_auth_token_response(std::string_view token, atransport* t) {
-    send_auth_response(token.data(), token.size(), t);
-}
-
-#endif  // ADB_HOST
-
 // Out-parameter APIs, returning their results instead. The one returning a transport pointer
 // is a static member of a trusted class (sockets finding 12). The checker takes its result
 // to borrow error too (G3), so callers do not write error while they use the transport.
@@ -473,7 +461,7 @@ void send_ready(unsigned local, unsigned remote, atransport* t, uint32_t ack_byt
         // Host byte order, as the memcpy this replaces wrote it.
         auto bytes = std::bit_cast<std::array<char, sizeof(ack_bytes)>>(ack_bytes);
         p->msg.data_length = bytes.size();
-        payload_assign(p->payload, bytes);
+        p->payload.assign(bytes);
     }
 
     send_packet(p, t);
@@ -667,7 +655,7 @@ void handle_packet(apacket* p, atransport* t) {
                 if (t->GetConnectionState() != kCsAuthorizing) {
                     t->SetConnectionState(kCsAuthorizing);
                 }
-                send_auth_token_response(payload_view(p->payload), t);
+                send_auth_response(payload_view(p->payload), t);
                 break;
 #else
             case ADB_AUTH_SIGNATURE: {

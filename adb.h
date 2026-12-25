@@ -134,17 +134,18 @@ int adb_server_main(int is_daemon, const std::string& socket_spec, const char* o
 
 std::string getEmulatorSerialString(int console_port);
 #if ADB_HOST
-atransport* find_emulator_transport_by_adb_port(int adb_port);
-atransport* find_emulator_transport_by_console_port(int console_port);
+// Whether an emulator is registered with that port.
+bool emulator_on_adb_port(int adb_port);
+bool emulator_on_console_port(int console_port);
 #endif
 
-__unsafe unique_fd service_to_fd(std::string_view name, atransport* transport);
+unique_fd service_to_fd(std::string_view name, atransport* transport);
 #if !ADB_HOST
 unique_fd daemon_service_to_fd(std::string_view name, atransport* transport);
 #endif
 
 #if ADB_HOST
-__unsafe asocket* host_service_to_socket(std::string_view name, std::string_view serial,
+asocket* host_service_to_socket(std::string_view name, std::string_view serial,
                                 TransportId transport_id);
 #endif
 

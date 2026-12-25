@@ -17,3 +17,12 @@ client/adbusb/adb_usb_descriptors.cpp
 adb_unique_fd.cpp
 client/blame_kill.cpp
 crypto/key.cpp
+socket_spec.cpp
+services.cpp
+adb_listeners.cpp
+client/transport_emulator.cpp
+client/adb_client.cpp
+client/auth.cpp
+client/incremental_server.cpp
+client/adbusb/adb_usb_connection.cpp
+client/transport_usb.cpp

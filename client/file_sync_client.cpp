@@ -169,10 +169,8 @@ struct SyncFeatures {
     bool shell2 = false;
 };
 
-// The feature names are C string globals; adb_get_feature_set's result is a static that is
-// never freed.
-__unsafe static std::optional<SyncFeatures> query_features(std::string& error) {
-    auto&& features = adb_get_feature_set(&error);
+static std::optional<SyncFeatures> query_features(std::string& error) {
+    auto&& features = adb_get_feature_set(out_param(error));
     if (!features) return std::nullopt;
     SyncFeatures f;
     f.stat2 = CanUseFeature(*features, kFeatureStat2);

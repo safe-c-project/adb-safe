@@ -38,6 +38,7 @@
 #include "client/adb_wifi.h"
 #endif
 #include "services.h"
+#include "socket.h"
 #include "socket_spec.h"
 #include "sysdeps.h"
 #include "transport.h"
@@ -57,6 +58,7 @@ void service_bootstrap_func(std::string service_name, std::function<void(unique_
 
 }  // namespace
 
+// Trusted: the detached thread owns a copy of |func| and one end of the socket pair.
 unique_fd create_service_thread(const char* service_name, std::function<void(unique_fd)> func) {
     int s[2];
     if (adb_socketpair(s)) {
@@ -85,9 +87,11 @@ unique_fd service_to_fd(std::string_view name, atransport* transport) {
 
     if (is_socket_spec(name)) {
         std::string error;
-        if (!socket_spec_connect(&ret, name, nullptr, nullptr, &error)) {
+        SocketConnection connection;
+        if (!socket_spec_connect(connection, name, error)) {
             LOG(ERROR) << "failed to connect to socket '" << name << "': " << error;
         }
+        ret = std::move(connection.fd);
     } else {
 #if !ADB_HOST
         ret = daemon_service_to_fd(name, transport);
@@ -109,8 +113,8 @@ void connect_emulator(const std::string& port_spec, std::string* response) {
         return;
     }
 
-    int console_port = strtol(pieces[0].c_str(), nullptr, 0);
-    int adb_port = strtol(pieces[1].c_str(), nullptr, 0);
+    int console_port = std::strtol(pieces[0].c_str(), nullptr, 0);
+    int adb_port = std::strtol(pieces[1].c_str(), nullptr, 0);
     if (console_port <= 0 || adb_port <= 0) {
         *response = android::base::StringPrintf("Invalid port numbers: %s", port_spec.c_str());
         return;
@@ -123,15 +127,14 @@ void connect_emulator(const std::string& port_spec, std::string* response) {
     // against double-registration too. From here, a better error message
     // can be produced. In the case of the race condition, the very specific
     // error message won't be shown, but the data doesn't get corrupted.
-    atransport* known_emulator = find_emulator_transport_by_adb_port(adb_port);
-    if (known_emulator != nullptr) {
+    if (emulator_on_adb_port(adb_port)) {
         *response = android::base::StringPrintf("Emulator already registered on port %d", adb_port);
         return;
     }
 
     // Preconditions met, try to connect to the emulator.
     std::string error;
-    if (!connect_emulator_arbitrary_ports(console_port, adb_port, &error)) {
+    if (!connect_emulator_arbitrary_ports(console_port, adb_port, out_param(error))) {
         *response = android::base::StringPrintf("Connected to emulator on ports %d,%d",
                                                 console_port, adb_port);
     } else {
@@ -144,10 +147,10 @@ static void connect_service(unique_fd fd, std::string host) {
     CHECK_NOT_LOOPER_THREAD();
 
     std::string response;
-    if (!strncmp(host.c_str(), "emu:", 4)) {
-        connect_emulator(host.c_str() + 4, &response);
+    if (host.starts_with("emu:")) {
+        connect_emulator(host.substr(4), out_param(response));
     } else {
-        connect_device(host, &response);
+        connect_device(host, out_param(response));
     }
 
     // Send response for emulator and device
@@ -215,7 +218,8 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
         ConnectionState t_state = kCsAny;
         atransport* t =
                 acquire_one_transport(transport_type, !serial.empty() ? serial.c_str() : nullptr,
-                                      transport_id, &is_ambiguous, &error, false, &t_state);
+                                      transport_id, out_param(is_ambiguous), out_param(error),
+                                      false, out_param(t_state));
 
         // If the target transport disconnect (to wait-for) is unclear, punt
         // to the user for corrective action (e.g. specify `adb -s <>
@@ -248,7 +252,7 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
 
         // Sleep before retrying.
         adb_pollfd pfd = {.fd = fd.get(), .events = POLLIN};
-        if (adb_poll(&pfd, 1, 100) != 0) {
+        if (adb_poll(out_param(pfd), 1, 100) != 0) {
             // The other end of the socket is closed, probably because the
             // client terminated. Bail out.
             SendFail(fd, error);
@@ -262,7 +266,7 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
 
 static void list_mdns_known_hosts(const unique_fd& fd) {
     std::string response;
-    android::base::ReadFileToString(GetKnownWifiHostsFile().KeyStorePath(), &response);
+    android::base::ReadFileToString(GetKnownWifiHostsFile().KeyStorePath(), out_param(response));
     SendProtocolString(fd.get(), response);
 }
 
@@ -276,32 +280,37 @@ asocket* host_service_to_socket(std::string_view name, std::string_view serial,
         return create_device_tracker(PROTOBUF);
     } else if (name == "track-devices-proto-text") {
         return create_device_tracker(TEXT_PROTOBUF);
-    } else if (android::base::ConsumePrefix(&name, "wait-for-")) {
-        std::string spec(name);
+    } else if (name.starts_with("wait-for-")) {
+        std::string spec(name.substr(strlen("wait-for-")));
         unique_fd fd =
-                create_service_thread("wait", std::bind(wait_service, std::placeholders::_1,
-                                                        std::string(serial), transport_id, spec));
+                create_service_thread("wait", [serial = std::string(serial), transport_id,
+                                               spec](unique_fd fd) {
+                    wait_service(std::move(fd), serial, transport_id, spec);
+                });
         return create_local_socket(std::move(fd));
-    } else if (android::base::ConsumePrefix(&name, "connect:")) {
-        std::string host(name);
+    } else if (name.starts_with("connect:")) {
+        std::string host(name.substr(strlen("connect:")));
         unique_fd fd = create_service_thread(
-                "connect", std::bind(connect_service, std::placeholders::_1, host));
+                "connect", [host](unique_fd fd) { connect_service(std::move(fd), host); });
         return create_local_socket(std::move(fd));
-    } else if (android::base::ConsumePrefix(&name, "pair:")) {
-        const char* divider = strchr(name.data(), ':');
-        if (!divider) {
+    } else if (name.starts_with("pair:")) {
+        name.remove_prefix(strlen("pair:"));
+        const size_t divider = name.find(':');
+        if (divider == std::string_view::npos) {
             return nullptr;
         }
-        std::string password(name.data(), divider);
-        std::string host(divider + 1);
+        std::string password(name.substr(0, divider));
+        std::string host(name.substr(divider + 1));
         unique_fd fd = create_service_thread(
-                "pair", std::bind(pair_service, std::placeholders::_1, host, password));
+                "pair", [host, password](unique_fd fd) {
+                    pair_service(std::move(fd), host, password);
+                });
         return create_local_socket(std::move(fd));
-    } else if (android::base::ConsumePrefix(&name, HostServices::kTrackMdnsServices)) {
+    } else if (name.starts_with(HostServices::kTrackMdnsServices)) {
         return create_mdns_tracker();
-    } else if (android::base::ConsumePrefix(&name, HostServices::kListMdnsKnownHosts)) {
+    } else if (name.starts_with(HostServices::kListMdnsKnownHosts)) {
         unique_fd fd = create_service_thread(
-                "list-mdns-known-hosts", std::bind(list_mdns_known_hosts, std::placeholders::_1));
+                "list-mdns-known-hosts", [](unique_fd fd) { list_mdns_known_hosts(fd); });
         return create_local_socket(std::move(fd));
     }
     return nullptr;

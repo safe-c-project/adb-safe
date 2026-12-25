@@ -28,6 +28,12 @@
 // Make sure fwrite is really adb_fwrite which works for UTF-8 on Windows.
 #include <sysdeps.h>
 
+#include <stdarg.h>
+
+#include <android-base/file.h>
+
+#include "client/adb_client.h"
+
 // Stuff from ninja's util.h that's needed below.
 #include <vector>
 using namespace std;
@@ -138,4 +144,36 @@ void LinePrinter::KeepInfoLine() {
       Out(info_line_);
       info_line_.clear();
   }
+}
+
+// Here and not in adb_client.cpp, which Safe C++ checks: it refuses the definition of a variadic
+// function.
+[[noreturn]] static void error_exit_va(int error, const char* fmt, va_list va) {
+    fflush(stdout);
+    fprintf(stderr, "%s: ", android::base::Basename(android::base::GetExecutablePath()).c_str());
+
+    vfprintf(stderr, fmt, va);
+
+    if (error != 0) {
+        fprintf(stderr, ": %s", strerror(error));
+    }
+
+    putc('\n', stderr);
+    fflush(stderr);
+
+    exit(EXIT_FAILURE);
+}
+
+void error_exit(const char* fmt, ...) {
+    va_list va;
+    va_start(va, fmt);
+    error_exit_va(0, fmt, va);
+    va_end(va);
+}
+
+void perror_exit(const char* fmt, ...) {
+    va_list va;
+    va_start(va, fmt);
+    error_exit_va(errno, fmt, va);
+    va_end(va);
 }
