@@ -1,0 +1,5 @@
+sockets.cpp
+transport.cpp
+adb.cpp
+client/file_sync_client.cpp
+pairing_connection/pairing_connection.cpp

@@ -1,0 +1,42 @@
+# What the Safe C++ checker may assume about android-base (vendor/libbase), which adb uses but this
+# port does not change. Trusted input, like an __unsafe body: every entry was read against the
+# header. Only calls that take values, references or C strings and keep no borrow are listed;
+# anything with an out pointer (ParseUint, ReadFileToString, SendFileDescriptorVector) is not.
+Name: AndroidBase
+Namespaces:
+  - Name: android
+    Namespaces:
+      - Name: base
+        Tags:
+          # The stream lives as long as the temporary LogMessage, which LOG() never lets escape.
+          - Name: LogMessage
+            TrustedInterface: true
+          # Saves errno and restores it in its destructor.
+          - Name: ErrnoRestorer
+            TrustedInterface: true
+          # Owns a descriptor number, closes it once.
+          - Name: unique_fd_impl
+            SafeCXXKind: owner
+            Methods:
+              - {Name: 'get', SafeCXXEffect: reads}
+              - {Name: 'ok', SafeCXXEffect: reads}
+              - {Name: 'reset', SafeCXXEffect: invalidates}
+              - {Name: 'release', SafeCXXEffect: invalidates}
+          # A copy of the number: it cannot dangle in memory, only name a closed descriptor.
+          - Name: borrowed_fd
+            TrustedInterface: true
+        Functions:
+          - {Name: ShouldLog, TrustedInterface: true}
+          - {Name: GetThreadId, TrustedInterface: true}
+          - {Name: Basename, TrustedInterface: true}
+          - {Name: Dirname, TrustedInterface: true}
+          - {Name: Split, TrustedInterface: true}
+          - {Name: Tokenize, TrustedInterface: true}
+          - {Name: Trim, TrustedInterface: true}
+          - {Name: StartsWith, TrustedInterface: true}
+          - {Name: EndsWith, TrustedInterface: true}
+          - {Name: EqualsIgnoreCase, TrustedInterface: true}
+          - {Name: StringReplace, TrustedInterface: true}
+          - {Name: GetExecutablePath, TrustedInterface: true}
+          - {Name: GetExecutableDirectory, TrustedInterface: true}
+          - {Name: ErrnoNumberAsString, TrustedInterface: true}
