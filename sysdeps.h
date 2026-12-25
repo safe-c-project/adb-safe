@@ -54,12 +54,13 @@
 #endif
 
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 #include "sysdeps/errno.h"
 #include "sysdeps/network.h"
 #include "sysdeps/stat.h"
 
 #if defined(__APPLE__)
-static inline void* mempcpy(void* dst, const void* src, size_t n) {
+__unsafe static inline void* mempcpy(void* dst ADB_LIFETIMEBOUND, const void* src, size_t n) {
     return static_cast<char*>(memcpy(dst, src, n)) + n;
 }
 #endif
@@ -245,9 +246,9 @@ ssize_t adb_recvmsg(borrowed_fd fd, adb_msghdr* msg, int flags);
 
 using adb_cmsghdr = WSACMSGHDR;
 
-extern adb_cmsghdr* adb_CMSG_FIRSTHDR(adb_msghdr* msgh);
-extern adb_cmsghdr* adb_CMSG_NXTHDR(adb_msghdr* msgh, adb_cmsghdr* cmsg);
-extern unsigned char* adb_CMSG_DATA(adb_cmsghdr* cmsg);
+extern adb_cmsghdr* adb_CMSG_FIRSTHDR(adb_msghdr* msgh ADB_LIFETIMEBOUND);
+extern adb_cmsghdr* adb_CMSG_NXTHDR(adb_msghdr* msgh ADB_LIFETIMEBOUND, adb_cmsghdr* cmsg);
+extern unsigned char* adb_CMSG_DATA(adb_cmsghdr* cmsg ADB_LIFETIMEBOUND);
 
 struct adb_pollfd {
     int fd;
@@ -445,11 +446,11 @@ static inline bool adb_is_separator(char c) {
     return c == '/';
 }
 
-static inline int get_fd_flags(borrowed_fd fd) {
+__unsafe static inline int get_fd_flags(borrowed_fd fd) {
     return fcntl(fd.get(), F_GETFD);
 }
 
-static inline void close_on_exec(borrowed_fd fd) {
+__unsafe static inline void close_on_exec(borrowed_fd fd) {
     int flags = get_fd_flags(fd);
     if (flags >= 0 && (flags & FD_CLOEXEC) == 0) {
         fcntl(fd.get(), F_SETFD, flags | FD_CLOEXEC);
@@ -465,23 +466,20 @@ static inline void close_on_exec(borrowed_fd fd) {
 // by unix_read(), unix_write(), unix_close()). Also, the C Runtime has
 // configurable CR/LF translation which defaults to text mode, but is settable
 // with _setmode().
-static inline int unix_open(std::string_view path, int options, ...) {
-    std::string zero_terminated(path.begin(), path.end());
-    if ((options & O_CREAT) == 0) {
-        return TEMP_FAILURE_RETRY(open(zero_terminated.c_str(), options));
-    } else {
-        int mode;
-        va_list args;
-        va_start(args, options);
-        mode = va_arg(args, int);
-        va_end(args);
-        return TEMP_FAILURE_RETRY(open(zero_terminated.c_str(), options, mode));
-    }
+__unsafe static inline int unix_open(std::string_view path, int options) {
+    std::string zero_terminated(path);
+    return TEMP_FAILURE_RETRY(open(zero_terminated.c_str(), options));
+}
+
+// With the mode O_CREAT needs. An overload, not a C variadic, which is refused even in __unsafe code.
+__unsafe static inline int unix_open(std::string_view path, int options, int mode) {
+    std::string zero_terminated(path);
+    return TEMP_FAILURE_RETRY(open(zero_terminated.c_str(), options, mode));
 }
 
 // Similar to the two-argument adb_open(), but takes a mode parameter for file
 // creation. See adb_open() for more info.
-static inline int adb_open_mode(const char* pathname, int options, int mode) {
+__unsafe static inline int adb_open_mode(const char* pathname, int options, int mode) {
     return TEMP_FAILURE_RETRY(open(pathname, options, mode));
 }
 
@@ -492,7 +490,7 @@ static inline int adb_open_mode(const char* pathname, int options, int mode) {
 // sysdeps_win32.cpp) uses Windows native file I/O and bypasses the C Runtime
 // and its CR/LF translation. The returned file descriptor should be used with
 // adb_read(), adb_write(), adb_close(), etc.
-static inline int adb_open(const char* pathname, int options) {
+__unsafe static inline int adb_open(const char* pathname, int options) {
     int fd = TEMP_FAILURE_RETRY(open(pathname, options));
     if (fd < 0) return -1;
     close_on_exec(fd);
@@ -511,7 +509,7 @@ static inline int adb_shutdown(borrowed_fd fd, int direction = SHUT_RDWR) {
 // Closes a file descriptor that came from adb_open() or adb_open_mode(), but
 // not designed to take a file descriptor from unix_open(). See the comments
 // for adb_open() for more info.
-inline int adb_close(int fd) {
+__unsafe inline int adb_close(int fd) {
     return close(fd);
 }
 #undef close
@@ -524,19 +522,19 @@ inline int adb_register_socket(int s) {
     return s;
 }
 
-static inline int adb_gethostname(char* name, size_t len) {
+__unsafe static inline int adb_gethostname(char* name, size_t len) {
     return gethostname(name, len);
 }
 
-static inline int adb_getlogin_r(char* buf, size_t bufsize) {
+__unsafe static inline int adb_getlogin_r(char* buf, size_t bufsize) {
     return getlogin_r(buf, bufsize);
 }
 
-static inline int adb_read(borrowed_fd fd, void* buf, size_t len) {
+__unsafe static inline int adb_read(borrowed_fd fd, void* buf, size_t len) {
     return TEMP_FAILURE_RETRY(read(fd.get(), buf, len));
 }
 
-static inline int adb_pread(borrowed_fd fd, void* buf, size_t len, off64_t offset) {
+__unsafe static inline int adb_pread(borrowed_fd fd, void* buf, size_t len, off64_t offset) {
 #if defined(__APPLE__)
     return TEMP_FAILURE_RETRY(pread(fd.get(), buf, len, offset));
 #else
@@ -545,7 +543,7 @@ static inline int adb_pread(borrowed_fd fd, void* buf, size_t len, off64_t offse
 }
 
 // Like unix_read(), but does not handle EINTR.
-static inline int unix_read_interruptible(borrowed_fd fd, void* buf, size_t len) {
+__unsafe static inline int unix_read_interruptible(borrowed_fd fd, void* buf, size_t len) {
     return read(fd.get(), buf, len);
 }
 
@@ -554,11 +552,11 @@ static inline int unix_read_interruptible(borrowed_fd fd, void* buf, size_t len)
 #undef pread
 #define pread ___xxx_pread
 
-static inline int adb_write(borrowed_fd fd, const void* buf, size_t len) {
+__unsafe static inline int adb_write(borrowed_fd fd, const void* buf, size_t len) {
     return TEMP_FAILURE_RETRY(write(fd.get(), buf, len));
 }
 
-static inline int adb_pwrite(int fd, const void* buf, size_t len, off64_t offset) {
+__unsafe static inline int adb_pwrite(int fd, const void* buf, size_t len, off64_t offset) {
 #if defined(__APPLE__)
     return TEMP_FAILURE_RETRY(pwrite(fd, buf, len, offset));
 #else
@@ -573,7 +571,7 @@ static inline int adb_pwrite(int fd, const void* buf, size_t len, off64_t offset
 #undef pwrite
 #define pwrite ___xxx_pwrite
 
-static inline int64_t adb_lseek(borrowed_fd fd, int64_t pos, int where) {
+__unsafe static inline int64_t adb_lseek(borrowed_fd fd, int64_t pos, int where) {
 #if defined(__APPLE__)
     return lseek(fd.get(), pos, where);
 #else
@@ -583,13 +581,13 @@ static inline int64_t adb_lseek(borrowed_fd fd, int64_t pos, int where) {
 #undef lseek
 #define lseek ___xxx_lseek
 
-static inline int adb_unlink(const char* path) {
+__unsafe static inline int adb_unlink(const char* path) {
     return unlink(path);
 }
 #undef unlink
 #define unlink ___xxx_unlink
 
-static inline int adb_creat(const char* path, int mode) {
+__unsafe static inline int adb_creat(const char* path, int mode) {
     int fd = TEMP_FAILURE_RETRY(creat(path, mode));
 
     if (fd < 0) return -1;
@@ -600,31 +598,31 @@ static inline int adb_creat(const char* path, int mode) {
 #undef creat
 #define creat ___xxx_creat
 
-static inline int unix_isatty(borrowed_fd fd) {
+__unsafe static inline int unix_isatty(borrowed_fd fd) {
     return isatty(fd.get());
 }
 #define isatty ___xxx_isatty
 
 // Helper for network_* functions.
-inline int _fd_set_error_str(int fd, std::string* error) {
+__unsafe inline int _fd_set_error_str(int fd, std::string* error) {
     if (fd == -1) {
         *error = strerror(errno);
     }
     return fd;
 }
 
-inline int network_inaddr_any_server(int port, int type, std::string* error) {
+__unsafe inline int network_inaddr_any_server(int port, int type, std::string* error) {
     return _fd_set_error_str(socket_inaddr_any_server(port, type), error);
 }
 
-static int get_adb_connect_timeout() {
+__unsafe static int get_adb_connect_timeout() {
     // Problematic pull services encountered (e.g.: chrome://inspect/#devices) tend to default
     // to pulling every 1s. Defaulting to 500ms gives enough time to fdevent to process packets
     // between the time these services hit us.
     return android::base::GetIntProperty("persist.adb.local_connect_timeout_ms", 500);
 }
 
-inline int network_local_client(const char* name, int namespace_id, int type, std::string* error) {
+__unsafe inline int network_local_client(const char* name, int namespace_id, int type, std::string* error) {
     int timeout = get_adb_connect_timeout();
     // As a failsafe for the new socket_local_client_timeout, we revert to the legacy version if
     // no timeout is requested.
@@ -636,13 +634,13 @@ inline int network_local_client(const char* name, int namespace_id, int type, st
     }
 }
 
-inline int network_local_server(const char* name, int namespace_id, int type, std::string* error) {
+__unsafe inline int network_local_server(const char* name, int namespace_id, int type, std::string* error) {
     return _fd_set_error_str(socket_local_server(name, namespace_id, type), error);
 }
 
 int network_connect(const std::string& host, int port, int type, int timeout, std::string* error);
 
-static inline int adb_socket_accept(borrowed_fd serverfd, struct sockaddr* addr,
+__unsafe static inline int adb_socket_accept(borrowed_fd serverfd, struct sockaddr* addr,
                                     socklen_t* addrlen) {
     int fd;
 
@@ -655,11 +653,11 @@ static inline int adb_socket_accept(borrowed_fd serverfd, struct sockaddr* addr,
 #undef accept
 #define accept ___xxx_accept
 
-inline int adb_getsockname(borrowed_fd fd, struct sockaddr* sockaddr, socklen_t* addrlen) {
+__unsafe inline int adb_getsockname(borrowed_fd fd, struct sockaddr* sockaddr, socklen_t* addrlen) {
     return getsockname(fd.get(), sockaddr, addrlen);
 }
 
-inline int adb_socket_get_local_port(borrowed_fd fd) {
+__unsafe inline int adb_socket_get_local_port(borrowed_fd fd) {
     return socket_get_local_port(fd.get());
 }
 
@@ -676,7 +674,7 @@ inline int adb_socket_get_local_port(borrowed_fd fd) {
 #define unix_lseek adb_lseek
 #define unix_close adb_close
 
-static inline int adb_thread_setname(const std::string& name) {
+__unsafe static inline int adb_thread_setname(const std::string& name) {
 #ifdef __APPLE__
     return pthread_setname_np(name.c_str());
 #else
@@ -689,7 +687,7 @@ static inline int adb_thread_setname(const std::string& name) {
 #endif
 }
 
-static inline int adb_setsockopt(borrowed_fd fd, int level, int optname, const void* optval,
+__unsafe static inline int adb_setsockopt(borrowed_fd fd, int level, int optname, const void* optval,
                                  socklen_t optlen) {
     return setsockopt(fd.get(), level, optname, optval, optlen);
 }
@@ -701,15 +699,15 @@ static inline int adb_socket(int domain, int type, int protocol) {
     return socket(domain, type, protocol);
 }
 
-static inline int adb_bind(borrowed_fd fd, const sockaddr* addr, int namelen) {
+__unsafe static inline int adb_bind(borrowed_fd fd, const sockaddr* addr, int namelen) {
     return bind(fd.get(), addr, namelen);
 }
 
-static inline int unix_socketpair(int d, int type, int protocol, int sv[2]) {
+__unsafe static inline int unix_socketpair(int d, int type, int protocol, int sv[2]) {
     return socketpair(d, type, protocol, sv);
 }
 
-static inline int adb_socketpair(int sv[2]) {
+__unsafe static inline int adb_socketpair(int sv[2]) {
     int rc;
 
     rc = unix_socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
@@ -724,11 +722,11 @@ static inline int adb_socketpair(int sv[2]) {
 #define socketpair ___xxx_socketpair
 
 typedef struct msghdr adb_msghdr;
-inline ssize_t adb_sendmsg(borrowed_fd fd, const adb_msghdr* msg, int flags) {
+__unsafe inline ssize_t adb_sendmsg(borrowed_fd fd, const adb_msghdr* msg, int flags) {
     return sendmsg(fd.get(), msg, flags);
 }
 
-inline ssize_t adb_recvmsg(borrowed_fd fd, adb_msghdr* msg, int flags) {
+__unsafe inline ssize_t adb_recvmsg(borrowed_fd fd, adb_msghdr* msg, int flags) {
     ssize_t ret = recvmsg(fd.get(), msg, flags);
     if (ret == -1) {
         PLOG(ERROR) << "adb_recmsg error";
@@ -738,37 +736,37 @@ inline ssize_t adb_recvmsg(borrowed_fd fd, adb_msghdr* msg, int flags) {
 
 using adb_cmsghdr = cmsghdr;
 
-inline adb_cmsghdr* adb_CMSG_FIRSTHDR(adb_msghdr* msgh) {
+__unsafe inline adb_cmsghdr* adb_CMSG_FIRSTHDR(adb_msghdr* msgh) {
     return CMSG_FIRSTHDR(msgh);
 }
 
-inline adb_cmsghdr* adb_CMSG_NXTHDR(adb_msghdr* msgh, adb_cmsghdr* cmsg) {
+__unsafe inline adb_cmsghdr* adb_CMSG_NXTHDR(adb_msghdr* msgh, adb_cmsghdr* cmsg) {
     return CMSG_NXTHDR(msgh, cmsg);
 }
 
-inline unsigned char* adb_CMSG_DATA(adb_cmsghdr* cmsg) {
+__unsafe inline unsigned char* adb_CMSG_DATA(adb_cmsghdr* cmsg) {
     return CMSG_DATA(cmsg);
 }
 
 typedef struct pollfd adb_pollfd;
-static inline int adb_poll(adb_pollfd* fds, size_t nfds, int timeout) {
+__unsafe static inline int adb_poll(adb_pollfd* fds, size_t nfds, int timeout) {
     return TEMP_FAILURE_RETRY(poll(fds, nfds, timeout));
 }
 
 #define poll ___xxx_poll
 
-static inline int adb_mkdir(const std::string& path, int mode) {
+__unsafe static inline int adb_mkdir(const std::string& path, int mode) {
     return mkdir(path.c_str(), mode);
 }
 
 #undef mkdir
 #define mkdir ___xxx_mkdir
 
-static inline int adb_rename(const char* oldpath, const char* newpath) {
+__unsafe static inline int adb_rename(const char* oldpath, const char* newpath) {
     return rename(oldpath, newpath);
 }
 
-static inline int adb_is_absolute_host_path(const char* path) {
+__unsafe static inline int adb_is_absolute_host_path(const char* path) {
     return path[0] == '/';
 }
 
@@ -788,14 +786,14 @@ class Process {
 
     constexpr explicit operator bool() const { return pid_ >= 0; }
 
-    void wait() {
+    __unsafe void wait() {
         if (*this) {
             int status;
             ::waitpid(pid_, &status, 0);
             pid_ = -1;
         }
     }
-    void kill() {
+    __unsafe void kill() {
         if (*this) {
             ::kill(pid_, SIGTERM);
         }
@@ -804,7 +802,7 @@ class Process {
   private:
     DISALLOW_COPY_AND_ASSIGN(Process);
 
-    pid_t pid_;
+    pid_t pid_ = -1;
 };
 
 Process adb_launch_process(std::string_view executable, std::vector<std::string> args,
@@ -812,7 +810,7 @@ Process adb_launch_process(std::string_view executable, std::vector<std::string>
 
 #endif /* !_WIN32 */
 
-static inline void disable_tcp_nagle(borrowed_fd fd) {
+__unsafe static inline void disable_tcp_nagle(borrowed_fd fd) {
     int off = 1;
     adb_setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &off, sizeof(off));
 }
