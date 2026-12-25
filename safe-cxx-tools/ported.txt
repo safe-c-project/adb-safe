@@ -8,3 +8,12 @@ client/detach.cpp
 client/discovered_services.cpp
 client/file_sync_client.cpp
 pairing_connection/pairing_connection.cpp
+fdevent/fdevent.cpp
+fdevent/fdevent_poll.cpp
+apacket_reader.cpp
+shell_service_protocol.cpp
+sysdeps/errno.cpp
+client/adbusb/adb_usb_descriptors.cpp
+adb_unique_fd.cpp
+client/blame_kill.cpp
+crypto/key.cpp

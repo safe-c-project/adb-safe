@@ -52,8 +52,6 @@ using namespace std::chrono_literals;
 // looper thread (handle_packet, the listeners and fdevent callbacks are all dispatched there,
 // and the fdevent_create/add/del calls on each path already CHECK it), so the lock never
 // excluded anything. Its recursion only served close_all_sockets -> close -> remove_socket.
-// (CHECK_LOOPER_THREAD() would state this here, but the checker refuses its read of
-// fdevent_context::looper_thread_id_ even inside __unsafe.)
 //
 // asockets own themselves (their close() frees them) and are reachable only through these
 // lists and raw peer pointers. Checked code has no type for that, so the lists, and the
@@ -393,7 +391,7 @@ __unsafe static void watch_closing_fd(unique_fd fd) {
             .begin = std::chrono::steady_clock::now(),
     };
 
-    fdevent* fde = fdevent_create(fd.release(), closing_socket_event, socket_info);
+    fdevent* fde = fdevent_create(fd.release(), closing_socket_event, socket_info).get();
     fdevent_add(fde, FDE_READ);
     fdevent_set_timeout(fde, 1s);
 }

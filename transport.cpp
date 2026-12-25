@@ -70,24 +70,6 @@ using namespace std::string_literals;
 using android::base::ScopedLockAssertion;
 using TlsError = TlsConnection::TlsError;
 
-// CHECK_LOOPER_THREAD() reads fdevent_context::looper_thread_id_, which the checker refuses
-// even inside __unsafe (PORT.md, sockets.cpp finding 6). A pointer to member is not a member
-// expression, so the read goes through one here and the assertions stay.
-__unsafe static void check_looper_thread(bool on_looper) {
-    constexpr auto field = &fdevent_context::looper_thread_id_;
-    const std::optional<uint64_t>& id = fdevent_get_ambient()->*field;
-    if (!id) return;
-    if (on_looper) {
-        CHECK_EQ(*id, android::base::GetThreadId());
-    } else {
-        CHECK_NE(*id, android::base::GetThreadId());
-    }
-}
-#undef CHECK_LOOPER_THREAD
-#undef CHECK_NOT_LOOPER_THREAD
-#define CHECK_LOOPER_THREAD() check_looper_thread(true)
-#define CHECK_NOT_LOOPER_THREAD() check_looper_thread(false)
-
 static void remove_transport(atransport* transport);
 static void transport_destroy(atransport* transport);
 
