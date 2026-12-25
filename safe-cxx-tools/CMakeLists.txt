@@ -79,6 +79,21 @@ set(LIBBASE chrono_utils cmsg file hex logging mapped_file parsebool parsenetadd
   properties result stringprintf strings threads errors_unix test_utils)
 list(TRANSFORM LIBBASE PREPEND ${V}/libbase/)
 list(TRANSFORM LIBBASE APPEND .cpp)
+# Copies of the platform headers, with the changes in platform-headers.patch: __unsafe on inline
+# functions that take raw pointers, field defaults, and unique_fd described to the checker (it is a
+# system header, where such marks are read). No layout or behavior change; only an ADB_SAFE_CXX build
+# uses them.
+set(OVERLAY ${CMAKE_CURRENT_BINARY_DIR}/overlay)
+if(ADB_SAFE_CXX)
+  file(REMOVE_RECURSE ${OVERLAY})
+  file(COPY ${V}/libbase/include/android-base DESTINATION ${OVERLAY}/checked)
+  file(COPY ${V}/core/include/cutils/sockets.h DESTINATION ${OVERLAY}/checked/cutils)
+  file(MAKE_DIRECTORY ${OVERLAY}/system/android-base)
+  file(RENAME ${OVERLAY}/checked/android-base/unique_fd.h ${OVERLAY}/system/android-base/unique_fd.h)
+  execute_process(COMMAND patch -p1 -s -i ${CMAKE_CURRENT_SOURCE_DIR}/platform-headers.patch
+    WORKING_DIRECTORY ${OVERLAY} COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
 add_library(platform STATIC ${CUTILS} ${LIBLOG} ${LIBBASE}
   ${V}/core/libcrypto_utils/android_pubkey.cpp ${V}/core/diagnose_usb/diagnose_usb.cpp ${V}/core/libutils/binder/Unicode.cpp
   ${V}/libziparchive/zip_archive.cc ${V}/libziparchive/zip_archive_stream_entry.cc
@@ -87,10 +102,10 @@ set_source_files_properties(${LIBLOG} PROPERTIES COMPILE_DEFINITIONS "LIBLOG_LOG
 target_compile_definitions(platform PRIVATE ZLIB_CONST)
 target_include_directories(platform PRIVATE ${V}/logging/liblog/include ${V}/core/libutils/include
   ${V}/core/diagnose_usb/include ${V}/libziparchive/incfs_support/include)
-target_include_directories(platform PUBLIC ${V}/boringssl/include ${V}/core/include ${V}/core/libcrypto_utils/include
-  ${V}/core/libcutils/include ${V}/core/diagnose_usb/include ${V}/libbase/include ${V}/libprocinfo/include
+target_include_directories(platform PUBLIC ${V}/core/include ${V}/core/libcrypto_utils/include
+  ${V}/core/libcutils/include ${V}/core/diagnose_usb/include ${V}/libprocinfo/include
   ${V}/libziparchive/include)
-target_include_directories(platform SYSTEM PUBLIC ${BREW_INCLUDES})
+target_include_directories(platform SYSTEM PUBLIC ${V}/libbase/include ${V}/boringssl/include ${BREW_INCLUDES})
 
 # The ported files. safe-cxx-tools/check.sh reads this list too.
 file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/ported.txt PORTED)
@@ -119,7 +134,12 @@ list(TRANSFORM ADB_SRCS PREPEND ${A}/ OUTPUT_VARIABLE ADB_ABS)
 add_library(adbhost STATIC ${ADB_ABS} ${PROTO_SRCS})
 add_dependencies(adbhost protos)
 target_compile_definitions(adbhost PRIVATE _GNU_SOURCE PUBLIC ADB_HOST=1 FMT_SHARED)
-target_include_directories(adbhost PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/gen ${A} ${A}/crypto/include
+if(ADB_SAFE_CXX)
+  target_include_directories(adbhost BEFORE PUBLIC ${OVERLAY}/checked)
+  target_include_directories(adbhost SYSTEM BEFORE PUBLIC ${OVERLAY}/system)
+endif()
+target_include_directories(adbhost SYSTEM PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/gen)
+target_include_directories(adbhost PUBLIC ${A} ${A}/crypto/include
   ${A}/pairing_auth/include ${A}/pairing_connection/include ${A}/tls/include)
 foreach(l protobuf/lib/libprotobuf.dylib fmt/lib/libfmt.dylib brotli/lib/libbrotlicommon.dylib
     brotli/lib/libbrotlidec.dylib brotli/lib/libbrotlienc.dylib lz4/lib/liblz4.dylib zstd/lib/libzstd.dylib
@@ -138,7 +158,7 @@ if(ADB_SAFE_CXX)
   get_filename_component(CXX_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
   foreach(f ${PORTED})
     set_property(SOURCE ${A}/${f} APPEND PROPERTY COMPILE_OPTIONS -fsafe-cxx -ferror-limit=0
-      "SHELL:-isystem ${CXX_DIR}/../share/safe-cxx-std")
+      "-isystem${CXX_DIR}/../share/safe-cxx-std")
   endforeach()
 endif()
 
