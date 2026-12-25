@@ -20,6 +20,7 @@
 #include "types.h"
 
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -35,10 +36,10 @@ class AdbUsbNative {
 
   private:
     // Return number of bytes written on success, -1 on error.
-    virtual int Write(const void* data, int len) = 0;
+    __unsafe virtual int Write(const void* data, int len) = 0;
 
     // Return number of bytes read on success, -1 on error.
-    virtual int Read(void* data, int len) = 0;
+    __unsafe virtual int Read(void* data, int len) = 0;
 
     // The USB speed negotiated by the device.
     virtual uint64_t NegotiatedSpeedMbps() = 0;
@@ -70,6 +71,11 @@ class AdbUsbConnection : public BlockingConnection {
   private:
     int ReadMessage(amessage* msg);
     int ReadPayload(apacket* p);
+    // Trusted: the pointer and the length passed to native_ are those of the object.
+    __unsafe int ReadBytes(std::span<char> out);
+    __unsafe int WriteBytes(std::span<const char> in);
+    // Trusted: the constructor is only called with an object, and native_ never changes after it.
+    __unsafe AdbUsbNative& native() ADB_LIFETIMEBOUND { return *native_; }
     std::unique_ptr<AdbUsbNative> ADB_NULLABLE native_;
 };
 

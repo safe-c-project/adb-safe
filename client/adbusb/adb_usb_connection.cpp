@@ -19,9 +19,17 @@
 
 #include "adb_trace.h"
 
+int AdbUsbConnection::ReadBytes(std::span<char> out) {
+    return native_->Read(out.data(), out.size());
+}
+
+int AdbUsbConnection::WriteBytes(std::span<const char> in) {
+    return native_->Write(in.data(), in.size());
+}
+
 int AdbUsbConnection::ReadMessage(amessage* msg) {
     DLOG(USB) << "UsbReadMessage";
-    return native_->Read(msg, sizeof(*msg));
+    return ReadBytes(message_bytes(*msg));
 }
 
 int AdbUsbConnection::ReadPayload(apacket* p) {
@@ -32,11 +40,11 @@ int AdbUsbConnection::ReadPayload(apacket* p) {
     }
 
     p->payload.resize(p->msg.data_length);
-    return native_->Read(&p->payload[0], p->payload.size());
+    return ReadBytes(p->payload.bytes());
 }
 
 bool AdbUsbConnection::Read(apacket* p) {
-    int n = ReadMessage(&p->msg);
+    int n = ReadMessage(out_param(p->msg));
     if (n < 0) {
         DLOG(USB) << "AdbUsbConnection: read terminated (message)";
         return false;
@@ -65,12 +73,12 @@ bool AdbUsbConnection::Read(apacket* p) {
 bool AdbUsbConnection::Write(apacket* packet) {
     int size = packet->msg.data_length;
 
-    if (native_->Write(&packet->msg, sizeof(packet->msg)) != sizeof(packet->msg)) {
+    if (WriteBytes(message_bytes(packet->msg)) != sizeof(packet->msg)) {
         PLOG(ERROR) << "AdbUsbConnection: 1 - write terminated";
         return false;
     }
 
-    if (packet->msg.data_length != 0 && native_->Write(packet->payload.data(), size) != size) {
+    if (packet->msg.data_length != 0 && WriteBytes(packet->payload.bytes().first(packet->msg.data_length)) != size) {
         PLOG(ERROR) << "AdbUsbConnection: 2 - write terminated";
         return false;
     }
@@ -84,20 +92,20 @@ bool AdbUsbConnection::DoTlsHandshake(RSA* key, std::string* auth_key) {
 }
 
 void AdbUsbConnection::Close() {
-    native_->Kick();
+    native().Kick();
 }
 
 void AdbUsbConnection::Reset() {
-    native_->Reset();
-    native_->Kick();
+    native().Reset();
+    native().Kick();
 }
 
 uint64_t AdbUsbConnection::NegotiatedSpeedMbps() {
-    return native_->NegotiatedSpeedMbps();
+    return native().NegotiatedSpeedMbps();
 }
 
 uint64_t AdbUsbConnection::MaxSpeedMbps() {
-    return native_->MaxSpeedMbps();
+    return native().MaxSpeedMbps();
 }
 
 namespace libadbusbconnection {
@@ -112,15 +120,7 @@ void cleanup() {
 // identical atransport objects onto the fdevent loop, causing transient duplicate device
 // errors.
 bool is_known_device(const std::string& serial) {
-    bool already_exists = false;
-    iterate_transports([&](const atransport* t) {
-        if (t->serial_name() == serial) {
-            already_exists = true;
-            return false;
-        }
-        return true;
-    });
-    return already_exists;
+    return !iterate_transports([serial](const atransport* t) { return t->serial_name() != serial; });
 }
 
 bool is_enabled() {

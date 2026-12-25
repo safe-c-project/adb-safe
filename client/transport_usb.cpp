@@ -35,9 +35,12 @@
 #define CHECK_PACKET_OVERFLOW 1
 #endif
 
+// Trusted: the usb_* functions take a pointer and a length, here those of the object. The handle lives
+// until the connection that owns it closes it in its destructor.
+//
 // Call usb_read using a buffer having a multiple of usb_get_max_packet_size() bytes
 // to avoid overflow. See http://libusb.sourceforge.net/api-1.0/packetoverflow.html.
-static int UsbReadMessage(usb_handle* h, amessage* msg) {
+__unsafe static int UsbReadMessage(usb_handle* h, amessage* msg) {
     DLOG(TRANSPORT) << "UsbReadMessage";
 
 #if CHECK_PACKET_OVERFLOW
@@ -61,7 +64,7 @@ static int UsbReadMessage(usb_handle* h, amessage* msg) {
 
 // Call usb_read using a buffer having a multiple of usb_get_max_packet_size() bytes
 // to avoid overflow. See http://libusb.sourceforge.net/api-1.0/packetoverflow.html.
-static int UsbReadPayload(usb_handle* h, apacket* p) {
+__unsafe static int UsbReadPayload(usb_handle* h, apacket* p) {
     DLOG(TRANSPORT) << android::base::StringPrintf("UsbReadPayload(%d)", p->msg.data_length);
 
     if (p->msg.data_length > MAX_PAYLOAD) {
@@ -95,7 +98,7 @@ static int UsbReadPayload(usb_handle* h, apacket* p) {
 }
 
 static int remote_read(apacket* p, usb_handle* usb) {
-    int n = UsbReadMessage(usb, &p->msg);
+    int n = UsbReadMessage(usb, out_param(p->msg));
     if (n < 0) {
         DLOG(TRANSPORT) << "remote usb: read terminated (message)";
         return -1;
@@ -122,23 +125,28 @@ static int remote_read(apacket* p, usb_handle* usb) {
 }
 
 UsbConnection::~UsbConnection() {
-    usb_close(handle_);
+    usb_close(handle_.get());
 }
 
 bool UsbConnection::Read(apacket* packet) {
-    int rc = remote_read(packet, handle_);
+    int rc = remote_read(packet, handle_.get());
     return rc == 0;
+}
+
+// Trusted: as UsbReadMessage.
+__unsafe static int usb_write(UncheckedPtr<usb_handle>& h, std::span<const char> data) {
+    return usb_write(h.get(), data.data(), data.size());
 }
 
 bool UsbConnection::Write(apacket* packet) {
     int size = packet->msg.data_length;
 
-    if (usb_write(handle_, &packet->msg, sizeof(packet->msg)) != sizeof(packet->msg)) {
+    if (usb_write(handle_, message_bytes(packet->msg)) != sizeof(packet->msg)) {
         PLOG(ERROR) << "remote usb: 1 - write terminated";
         return false;
     }
 
-    if (packet->msg.data_length != 0 && usb_write(handle_, packet->payload.data(), size) != size) {
+    if (packet->msg.data_length != 0 && usb_write(handle_, packet->payload.bytes().first(packet->msg.data_length)) != size) {
         PLOG(ERROR) << "remote usb: 2 - write terminated";
         return false;
     }
@@ -153,12 +161,12 @@ bool UsbConnection::DoTlsHandshake(RSA* key, std::string* auth_key) {
 }
 
 void UsbConnection::Reset() {
-    usb_reset(handle_);
-    usb_kick(handle_);
+    usb_reset(handle_.get());
+    usb_kick(handle_.get());
 }
 
 void UsbConnection::Close() {
-    usb_kick(handle_);
+    usb_kick(handle_.get());
 }
 
 void init_usb_transport(atransport* t, usb_handle* h) {
