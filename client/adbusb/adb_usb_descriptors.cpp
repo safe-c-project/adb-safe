@@ -18,86 +18,84 @@
 
 #include <utils/Unicode.h>
 #include <algorithm>
+#include <optional>
 
 namespace libadbusbconnection {
 
-uint64_t CalculateMaxSpeedFromBos(const uint8_t* data, size_t length) {
-    if (length < sizeof(BosDescriptor)) {
+uint64_t CalculateMaxSpeedFromBos(std::span<const uint8_t> bos) {
+    if (bos.size() < sizeof(BosDescriptor)) {
         return kSpeedHighMbps;
     }
-    const uint8_t* ptr = data + sizeof(BosDescriptor);
-    const uint8_t* end = data + length;
+    std::span<const uint8_t> rest = bos.subspan(sizeof(BosDescriptor));
     uint64_t max_speed = kSpeedHighMbps;
-    while (ptr < end) {
-        size_t remaining = end - ptr;
-        if (remaining < sizeof(DeviceCapabilityDescriptor)) {
+    while (rest.size() >= kDeviceCapabilitySize) {
+        const size_t length = rest[kDescriptorLengthOffset];
+        if (length == 0 || length > rest.size()) {
             break;
         }
-        const auto* cap = reinterpret_cast<const DeviceCapabilityDescriptor*>(ptr);
-        if (cap->bLength == 0 || cap->bLength > remaining) {
-            break;
-        }
-        if (cap->bDescriptorType == static_cast<uint8_t>(UsbDescriptorType::DeviceCapability) &&
-            cap->bLength >= 3) {
-            if (cap->bDevCapabilityType ==
-                static_cast<uint8_t>(UsbDeviceCapabilityType::SuperSpeedPlusUSB)) {
+        if (rest[kDescriptorTypeOffset] ==
+                    static_cast<uint8_t>(UsbDescriptorType::DeviceCapability) &&
+            length >= kDeviceCapabilitySize) {
+            const uint8_t type = rest[kDeviceCapabilityTypeOffset];
+            if (type == static_cast<uint8_t>(UsbDeviceCapabilityType::SuperSpeedPlusUSB)) {
                 max_speed = std::max(max_speed, kSpeedSuperPlusMbps);
-            } else if (cap->bDevCapabilityType ==
-                       static_cast<uint8_t>(UsbDeviceCapabilityType::SuperSpeedUSB)) {
+            } else if (type == static_cast<uint8_t>(UsbDeviceCapabilityType::SuperSpeedUSB)) {
                 max_speed = std::max(max_speed, kSpeedSuperMbps);
             }
         }
-        ptr += cap->bLength;
+        rest = rest.subspan(length);
     }
     return max_speed;
 }
 
-std::vector<uint16_t> ParseUsbSupportedLanguages(const uint8_t* descriptor_data, size_t length) {
+// The 16-bit little-endian units of a string descriptor, or nullopt if it is not a valid one.
+static std::optional<std::u16string> StringDescriptorUnits(std::span<const uint8_t> descriptor) {
+    if (descriptor.size() < kDescriptorHeaderSize) {
+        return std::nullopt;
+    }
+    const size_t length = descriptor[kDescriptorLengthOffset];
+    if (length < kDescriptorHeaderSize || length > descriptor.size()) {
+        return std::nullopt;
+    }
+    if (descriptor[kDescriptorTypeOffset] != static_cast<uint8_t>(UsbDescriptorType::String)) {
+        return std::nullopt;
+    }
+
+    std::u16string units;
+    for (size_t i = kDescriptorHeaderSize; i + 1 < length; i += 2) {
+        units.push_back(static_cast<char16_t>(descriptor[i] | (descriptor[i + 1] << 8)));
+    }
+    return units;
+}
+
+std::vector<uint16_t> ParseUsbSupportedLanguages(std::span<const uint8_t> descriptor) {
     std::vector<uint16_t> supported_langs;
-    if (length < sizeof(UsbStringDescriptor)) {
-        return supported_langs;
-    }
-
-    const auto* desc = reinterpret_cast<const UsbStringDescriptor*>(descriptor_data);
-    if (desc->bLength < sizeof(UsbStringDescriptor) || desc->bLength > length) {
-        return supported_langs;
-    }
-    if (desc->bDescriptorType != static_cast<uint8_t>(UsbDescriptorType::String)) {
-        return supported_langs;
-    }
-
-    int lang_count = (desc->bLength - sizeof(UsbStringDescriptor)) / sizeof(uint16_t);
-    for (int i = 0; i < lang_count; i++) {
-        supported_langs.push_back(desc->bString[i]);
+    if (std::optional<std::u16string> units = StringDescriptorUnits(descriptor)) {
+        for (char16_t unit : *units) supported_langs.push_back(unit);
     }
     return supported_langs;
 }
 
-std::string ParseUsbStringDescriptor(const uint8_t* descriptor_data, size_t length) {
-    if (length < sizeof(UsbStringDescriptor)) {
-        return "";
-    }
-
-    const auto* desc = reinterpret_cast<const UsbStringDescriptor*>(descriptor_data);
-    if (desc->bLength < sizeof(UsbStringDescriptor) || desc->bLength > length) {
-        return "";
-    }
-    if (desc->bDescriptorType != static_cast<uint8_t>(UsbDescriptorType::String)) {
-        return "";
-    }
-
-    int count = (desc->bLength - sizeof(UsbStringDescriptor)) / sizeof(uint16_t);
-    std::string result;
-    ssize_t utf8_length =
-            utf16_to_utf8_length(reinterpret_cast<const char16_t*>(desc->bString), count);
+// Trusted: libutils takes pointers and lengths. The result has the size utf16_to_utf8_length gave,
+// plus the terminator that utf16_to_utf8 writes.
+__unsafe static std::string Utf16ToUtf8(const std::u16string& units) {
+    ssize_t utf8_length = utf16_to_utf8_length(units.data(), units.size());
     if (utf8_length <= 0) {
         return "";
     }
+    std::string result;
     result.resize(utf8_length + 1);
-    utf16_to_utf8(reinterpret_cast<const char16_t*>(desc->bString), count, &result[0],
-                  result.size());
+    utf16_to_utf8(units.data(), units.size(), &result[0], result.size());
     result.resize(utf8_length);
     return result;
+}
+
+std::string ParseUsbStringDescriptor(std::span<const uint8_t> descriptor) {
+    std::optional<std::u16string> units = StringDescriptorUnits(descriptor);
+    if (!units) {
+        return std::string();
+    }
+    return Utf16ToUtf8(*units);
 }
 
 }  // namespace libadbusbconnection

@@ -18,8 +18,12 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+#include <span>
 #include <string>
 #include <vector>
+
+#include "safe_cxx.h"
 
 namespace libadbusbconnection {
 
@@ -28,28 +32,24 @@ constexpr uint64_t kSpeedHighMbps = 480;
 constexpr uint64_t kSpeedSuperMbps = 5000;
 constexpr uint64_t kSpeedSuperPlusMbps = 10000;
 
-// Shared OS-Agnostic USB structs for BOS parsing
+// Sizes and field offsets of the descriptors parsed here. Every one starts with bLength, the size of
+// the whole descriptor, and bDescriptorType.
+constexpr size_t kDescriptorLengthOffset = 0;
+constexpr size_t kDescriptorTypeOffset = 1;
+constexpr size_t kDescriptorHeaderSize = 2;
+
 // Source: USB 3.2 Specification, Section 9.6.2
 struct __attribute__((packed)) BosDescriptor {
-    uint8_t bLength;
-    uint8_t bDescriptorType;
-    uint16_t wTotalLength;
-    uint8_t bNumDeviceCaps;
+    uint8_t bLength = 0;
+    uint8_t bDescriptorType = 0;
+    uint16_t wTotalLength = 0;
+    uint8_t bNumDeviceCaps = 0;
 };
 
+// bLength, bDescriptorType, bDevCapabilityType.
 // Source: USB 3.2 Specification, Section 9.6.2
-struct __attribute__((packed)) DeviceCapabilityDescriptor {
-    uint8_t bLength;
-    uint8_t bDescriptorType;
-    uint8_t bDevCapabilityType;
-};
-
-// Source: USB 2.0 Specification, Section 9.6.7
-struct __attribute__((packed)) UsbStringDescriptor {
-    uint8_t bLength;
-    uint8_t bDescriptorType;
-    uint16_t bString[];
-};
+constexpr size_t kDeviceCapabilitySize = 3;
+constexpr size_t kDeviceCapabilityTypeOffset = 2;
 
 // BOS Capability Constants
 enum class UsbDescriptorType : uint8_t {
@@ -94,12 +94,24 @@ enum class UsbDeviceCapabilityType : uint8_t {
 };
 
 // Parses BOS capability descriptors to determine the maximum theoretical USB speed.
-uint64_t CalculateMaxSpeedFromBos(const uint8_t* bos_data, size_t length);
+uint64_t CalculateMaxSpeedFromBos(std::span<const uint8_t> bos);
 
 // Extracts the list of supported language IDs from a USB String Descriptor (Index 0).
-std::vector<uint16_t> ParseUsbSupportedLanguages(const uint8_t* descriptor_data, size_t length);
+std::vector<uint16_t> ParseUsbSupportedLanguages(std::span<const uint8_t> descriptor);
 
 // Decodes a UTF-16LE USB String Descriptor into a UTF-8 string.
-std::string ParseUsbStringDescriptor(const uint8_t* descriptor_data, size_t length);
+std::string ParseUsbStringDescriptor(std::span<const uint8_t> descriptor);
+
+// The same for callers with a C buffer. Trusted: |data| must hold |length| bytes.
+__unsafe inline uint64_t CalculateMaxSpeedFromBos(const uint8_t* data, size_t length) {
+    return CalculateMaxSpeedFromBos(std::span<const uint8_t>(data, length));
+}
+__unsafe inline std::vector<uint16_t> ParseUsbSupportedLanguages(const uint8_t* data,
+                                                                 size_t length) {
+    return ParseUsbSupportedLanguages(std::span<const uint8_t>(data, length));
+}
+__unsafe inline std::string ParseUsbStringDescriptor(const uint8_t* data, size_t length) {
+    return ParseUsbStringDescriptor(std::span<const uint8_t>(data, length));
+}
 
 }  // namespace libadbusbconnection

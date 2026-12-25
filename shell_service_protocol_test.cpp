@@ -69,7 +69,7 @@ class ShellProtocolTest : public ::testing::Test {
 
     // Fakes the buffer size so we can test filling buffers.
     void SetReadDataCapacity(size_t size) {
-        read_protocol_->buffer_end_ = read_protocol_->data() + size;
+        read_protocol_->data_capacity_ = size;
     }
 
 #if !defined(_WIN32)

@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <errno.h>
+
 #include <charconv>
 #include <condition_variable>
 #include <mutex>
@@ -57,8 +59,11 @@ inline std::string dump_header(const amessage* msg) {
 }
 std::string dump_packet(std::string_view name, std::string_view func, const apacket& p);
 
-// strerror(errno) as a string of its own.
-__unsafe std::string errno_str();
+// strerror as a string of its own.
+__unsafe std::string errno_str(int error);
+inline std::string errno_str() {
+    return errno_str(errno);
+}
 std::string perror_str(std::string_view msg);
 
 // getenv, copied. Trusted: |name| is a C string, and nothing in adb changes the environment of a

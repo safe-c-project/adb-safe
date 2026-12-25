@@ -758,11 +758,6 @@ __unsafe bool FdConnection::DispatchWrite(std::span<const char> buf) {
     return WriteFdExactly(fd_.get(), buf.data(), buf.size());
 }
 
-// The wire header is the in-memory amessage, read and written as its bytes.
-__unsafe static std::span<char> message_bytes(amessage& msg [[clang::lifetimebound]]) {
-    return {reinterpret_cast<char*>(&msg), sizeof(msg)};
-}
-
 // The first len bytes of a payload. Write sends msg.data_length bytes, not payload.size(); every
 // sender sets the two equal, which the CHECK states.
 __unsafe static std::span<char> payload_bytes(apacket::payload_type& payload

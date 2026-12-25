@@ -223,8 +223,8 @@ std::string dump_packet(std::string_view name, std::string_view func, const apac
 }
 
 // Trusted: strerror returns a C string, which is copied before anything else can change it.
-std::string errno_str() {
-    return strerror(errno);
+std::string errno_str(int error) {
+    return strerror(error);
 }
 
 std::string perror_str(std::string_view msg) {

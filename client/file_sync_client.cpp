@@ -71,10 +71,6 @@ static constexpr bool kBackslashIsSeparator = false;
 // out pointer, so everything below them is checked.
 
 // strerror returns a pointer into a static buffer.
-__unsafe static std::string errno_str(int error) {
-    return strerror(error);
-}
-
 // The public entry points take argv strings.
 __unsafe static std::string from_c(const char* s) {
     return s;

@@ -19,8 +19,12 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <span>
 
 #include "adb_io.h"
+#include "types.h"
 
 ShellProtocol::ShellProtocol(borrowed_fd fd) : fd_(fd) {
     buffer_[0] = kIdInvalid;
@@ -32,18 +36,19 @@ ShellProtocol::~ShellProtocol() {
 bool ShellProtocol::Read() {
     // Only read a new header if we've finished the last packet.
     if (!bytes_left_) {
-        if (!ReadFdExactly(fd_, buffer_, kHeaderSize)) {
+        const std::span<char> header = std::span<char>(buffer_).first(kHeaderSize);
+        if (!ReadFdExactly(fd_, header)) {
             return false;
         }
 
-        length_t packet_length;
-        memcpy(&packet_length, &buffer_[1], sizeof(packet_length));
-        bytes_left_ = packet_length;
+        std::array<char, sizeof(length_t)> packet_length{};
+        copy_bytes(packet_length, header.subspan(1));
+        bytes_left_ = std::bit_cast<length_t>(packet_length);
         data_length_ = 0;
     }
 
     size_t read_length = std::min(bytes_left_, data_capacity());
-    if (read_length && !ReadFdExactly(fd_, data(), read_length)) {
+    if (read_length && !ReadFdExactly(fd_, std::span<char>(buffer_).subspan(kHeaderSize, read_length))) {
         return false;
     }
 
@@ -55,8 +60,9 @@ bool ShellProtocol::Read() {
 
 bool ShellProtocol::Write(Id id, size_t length) {
     buffer_[0] = id;
-    length_t typed_length = length;
-    memcpy(&buffer_[1], &typed_length, sizeof(typed_length));
+    const auto typed_length =
+            std::bit_cast<std::array<char, sizeof(length_t)>>(static_cast<length_t>(length));
+    copy_bytes(std::span<char>(buffer_).subspan(1), typed_length);
 
-    return WriteFdExactly(fd_, buffer_, kHeaderSize + length);
+    return WriteFdExactly(fd_, std::span<const char>(buffer_).first(kHeaderSize + length));
 }

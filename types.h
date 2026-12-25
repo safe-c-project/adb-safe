@@ -181,6 +181,14 @@ struct amessage {
     uint32_t magic = 0;       /* command ^ 0xffffffff             */
 };
 
+// The header as it goes over the wire: the bytes of the struct, little-endian on every host adb has.
+__unsafe inline std::span<char> message_bytes(amessage& msg ADB_LIFETIMEBOUND) {
+    return {reinterpret_cast<char*>(&msg), sizeof(msg)};
+}
+__unsafe inline std::span<const char> message_bytes(const amessage& msg ADB_LIFETIMEBOUND) {
+    return {reinterpret_cast<const char*>(&msg), sizeof(msg)};
+}
+
 struct apacket {
     using payload_type = Block;
     amessage msg;
