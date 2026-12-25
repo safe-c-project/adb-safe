@@ -26,12 +26,13 @@
 
 #include <array>
 #include <deque>
+#include <span>
+#include <string>
 #include <fstream>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
 
-#include <android-base/endian.h>
 #include <android-base/strings.h>
 
 #include "adb.h"
@@ -41,6 +42,7 @@
 #include "adb_unique_fd.h"
 #include "adb_utils.h"
 #include "incremental_utils.h"
+#include "types.h"
 
 namespace incremental {
 
@@ -63,6 +65,7 @@ using CompressionType = int8_t;
 using RequestType = int16_t;
 using ChunkHeader = int32_t;
 using MagicType = uint32_t;
+
 
 static constexpr MagicType INCR = 0x494e4352;  // LE INCR
 
@@ -87,104 +90,100 @@ static constexpr inline off64_t blockIndexToOffset(BlockIdx blockIdx) {
     return static_cast<off64_t>(blockIdx) * kBlockSize;
 }
 
+// Every number on the wire is big-endian.
 template <typename T>
-static inline constexpr T toBigEndian(T t) {
-    using unsigned_type = std::make_unsigned_t<T>;
-    if constexpr (std::is_same_v<T, int16_t>) {
-        return htobe16(static_cast<unsigned_type>(t));
-    } else if constexpr (std::is_same_v<T, int32_t>) {
-        return htobe32(static_cast<unsigned_type>(t));
-    } else if constexpr (std::is_same_v<T, int64_t>) {
-        return htobe64(static_cast<unsigned_type>(t));
-    } else {
-        return t;
+static void putBigEndian(std::span<char> out, size_t offset, T value) {
+    const auto bits = static_cast<std::make_unsigned_t<T>>(value);
+    for (size_t i = 0; i < sizeof(T); ++i) {
+        out[offset + i] = static_cast<char>(bits >> (8 * (sizeof(T) - 1 - i)));
     }
 }
 
 template <typename T>
-static inline constexpr T readBigEndian(void* data) {
-    using unsigned_type = std::make_unsigned_t<T>;
-    if constexpr (std::is_same_v<T, int16_t>) {
-        return static_cast<T>(be16toh(*reinterpret_cast<unsigned_type*>(data)));
-    } else if constexpr (std::is_same_v<T, int32_t>) {
-        return static_cast<T>(be32toh(*reinterpret_cast<unsigned_type*>(data)));
-    } else if constexpr (std::is_same_v<T, int64_t>) {
-        return static_cast<T>(be64toh(*reinterpret_cast<unsigned_type*>(data)));
-    } else {
-        return T();
+static T getBigEndian(std::span<const char> in, size_t offset) {
+    std::make_unsigned_t<T> bits = 0;
+    for (size_t i = 0; i < sizeof(T); ++i) {
+        bits = static_cast<std::make_unsigned_t<T>>((bits << 8) | static_cast<uint8_t>(in[offset + i]));
     }
+    return static_cast<T>(bits);
 }
 
 // Received from device
 // !Does not include magic!
 struct RequestCommand {
-    RequestType request_type;  // 2 bytes
-    FileId file_id;            // 2 bytes
-    union {
-        BlockIdx block_idx;
-        NumBlocks num_blocks;
-    };  // 4 bytes
-} __attribute__((packed));
+    RequestType request_type = 0;  // 2 bytes
+    FileId file_id = 0;            // 2 bytes
+    BlockIdx block_idx = 0;        // 4 bytes, a number of blocks in some requests
+
+    static constexpr size_t kSize = 8;
+};
 
 // Placed before actual data bytes of each block
 struct ResponseHeader {
-    FileId file_id;                    // 2 bytes
-    BlockType block_type;              // 1 byte
-    CompressionType compression_type;  // 1 byte
-    BlockIdx block_idx;                // 4 bytes
-    BlockSize block_size;              // 2 bytes
+    FileId file_id = 0;                    // 2 bytes
+    BlockType block_type = 0;              // 1 byte
+    CompressionType compression_type = 0;  // 1 byte
+    BlockIdx block_idx = 0;                // 4 bytes
+    BlockSize block_size = 0;              // 2 bytes
 
-    static constexpr size_t responseSizeFor(size_t dataSize) {
-        return dataSize + sizeof(ResponseHeader);
+    static constexpr size_t kSize = 10;
+
+    std::array<char, kSize> toBytes() const {
+        std::array<char, kSize> bytes{};
+        putBigEndian(bytes, 0, file_id);
+        putBigEndian(bytes, 2, block_type);
+        putBigEndian(bytes, 3, compression_type);
+        putBigEndian(bytes, 4, block_idx);
+        putBigEndian(bytes, 8, block_size);
+        return bytes;
     }
-} __attribute__((packed));
+};
 
-template <size_t Size = kBlockSize>
-struct BlockBuffer {
-    ResponseHeader header;
-    char data[Size];
-} __attribute__((packed));
+// Trusted: pread(2) and LZ4 take a pointer and a length, here those of the span.
+__unsafe static int64_t PreadBlock(borrowed_fd fd, std::span<char> out, off64_t offset) {
+    return adb_pread(fd, out.data(), out.size(), offset);
+}
+
+// The size of the compressed data in |out|, or 0 if it does not fit.
+__unsafe static int CompressLz4(std::span<const char> in, std::span<char> out) {
+    return LZ4_compress_default(in.data(), out.data(), in.size(), out.size());
+}
 
 // Holds streaming state for a file
 class File {
   public:
     // Plain file
-    File(const char* filepath, FileId id, int64_t size, unique_fd fd, int64_t tree_offset,
+    File(std::string filepath, FileId id, int64_t size, unique_fd fd, int64_t tree_offset,
          unique_fd tree_fd)
-        : File(filepath, id, size, tree_offset) {
+        : File(std::move(filepath), id, size, tree_offset) {
         this->fd_ = std::move(fd);
         this->tree_fd_ = std::move(tree_fd);
-        priority_blocks_ = PriorityBlocksForFile(filepath, fd_.get(), size);
+        priority_blocks_ = PriorityBlocksForFile(this->filepath, fd_.get(), size);
     }
-    int64_t ReadDataBlock(BlockIdx block_idx, void* buf, bool* is_zip_compressed) const {
-        int64_t bytes_read = -1;
-        const off64_t offsetStart = blockIndexToOffset(block_idx);
-        bytes_read = adb_pread(fd_, buf, kBlockSize, offsetStart);
-        return bytes_read;
+    int64_t ReadDataBlock(BlockIdx block_idx, std::span<char> buf) const {
+        return PreadBlock(fd_, buf, blockIndexToOffset(block_idx));
     }
-    int64_t ReadTreeBlock(BlockIdx block_idx, void* buf) const {
-        int64_t bytes_read = -1;
-        const off64_t offsetStart = tree_offset_ + blockIndexToOffset(block_idx);
-        bytes_read = adb_pread(tree_fd_, buf, kBlockSize, offsetStart);
-        return bytes_read;
+    int64_t ReadTreeBlock(BlockIdx block_idx, std::span<char> buf) const {
+        return PreadBlock(tree_fd_, buf, tree_offset_ + blockIndexToOffset(block_idx));
     }
 
-    const std::vector<BlockIdx>& PriorityBlocks() const { return priority_blocks_; }
+    const std::vector<BlockIdx>& PriorityBlocks() const ADB_LIFETIMEBOUND { return priority_blocks_; }
 
     bool hasTree() const { return tree_fd_.ok(); }
 
-    std::vector<bool> sentBlocks;
+    // One flag per block.
+    std::vector<uint8_t> sentBlocks;
     NumBlocks sentBlocksCount = 0;
 
-    std::vector<bool> sentTreeBlocks;
+    std::vector<uint8_t> sentTreeBlocks;
 
-    const char* const filepath;
-    const FileId id;
-    const int64_t size;
+    std::string filepath;
+    FileId id = 0;
+    int64_t size = 0;
 
   private:
-    File(const char* filepath, FileId id, int64_t size, int64_t tree_offset)
-        : filepath(filepath), id(id), size(size), tree_offset_(tree_offset) {
+    File(std::string filepath, FileId id, int64_t size, int64_t tree_offset)
+        : filepath(std::move(filepath)), id(id), size(size), tree_offset_(tree_offset) {
         sentBlocks.resize(numBytesToNumBlocks(size));
         sentTreeBlocks.resize(verity_tree_blocks_for_file(size));
     }
@@ -192,48 +191,53 @@ class File {
     std::vector<BlockIdx> priority_blocks_;
 
     unique_fd tree_fd_;
-    const int64_t tree_offset_;
+    int64_t tree_offset_ = 0;
 };
+
+// Trusted: checked code cannot name a range that is part of a container. The CHECK keeps it inside.
+__unsafe static void drop_front(std::vector<char>& bytes, size_t count) {
+    CHECK_LE(count, bytes.size());
+    bytes.erase(bytes.begin(), bytes.begin() + count);
+}
 
 class IncrementalServer {
   public:
     IncrementalServer(unique_fd adb_fd, unique_fd output_fd, std::vector<File> files)
         : adb_fd_(std::move(adb_fd)), output_fd_(std::move(output_fd)), files_(std::move(files)) {
         buffer_.reserve(kReadBufferSize);
-        pendingBlocksBuffer_.resize(kChunkFlushSize + 2 * kBlockSize);
-        pendingBlocks_ = pendingBlocksBuffer_.data() + sizeof(ChunkHeader);
+        pendingBlocks_.reserve(kChunkFlushSize + 2 * kBlockSize);
+        pendingBlocks_.resize(sizeof(ChunkHeader));
     }
 
     bool Serve();
 
   private:
     struct PrefetchState {
-        const File* file;
+        // Index into files_.
+        size_t file = 0;
         BlockIdx overallIndex = 0;
         BlockIdx overallEnd = 0;
         BlockIdx priorityIndex = 0;
+        BlockIdx priorityEnd = 0;
 
         explicit PrefetchState(const File& f, BlockIdx start, int count)
-            : file(&f),
+            : file(f.id),
               overallIndex(start),
-              overallEnd(std::min<BlockIdx>(start + count, f.sentBlocks.size())) {}
+              overallEnd(std::min<BlockIdx>(start + count, f.sentBlocks.size())),
+              priorityEnd(f.PriorityBlocks().size()) {}
 
         explicit PrefetchState(const File& f)
             : PrefetchState(f, 0, (BlockIdx)f.sentBlocks.size()) {}
 
-        bool done() const {
-            const bool overallSent = (overallIndex >= overallEnd);
-            if (file->PriorityBlocks().empty()) {
-                return overallSent;
-            }
-            return overallSent && (priorityIndex >= (BlockIdx)file->PriorityBlocks().size());
-        }
+        bool done() const { return overallIndex >= overallEnd && priorityIndex >= priorityEnd; }
     };
 
-    bool SkipToRequest(void* buffer, size_t* size, bool blocking);
+    enum class SkipResult { Found, None, Closed };
+    // Finds the next request and copies it to |buffer|, unless the result is None or Closed.
+    SkipResult SkipToRequest(std::span<char> buffer, bool blocking);
     std::optional<RequestCommand> ReadRequest(bool blocking);
 
-    void erase_buffer_head(int count) { buffer_.erase(buffer_.begin(), buffer_.begin() + count); }
+    void erase_buffer_head(int count) { drop_front(buffer_, count); }
 
     enum class SendResult { Sent, Skipped, Error };
     SendResult SendDataBlock(FileId fileId, BlockIdx blockIdx, bool flush = false);
@@ -244,7 +248,7 @@ class IncrementalServer {
     bool SendDone();
     void RunPrefetching();
 
-    void Send(const void* data, size_t size, bool flush);
+    void Send(const ResponseHeader& header, std::span<const char> data, bool flush);
     void Flush();
     using TimePoint = decltype(std::chrono::high_resolution_clock::now());
     bool ServingComplete(std::optional<TimePoint> startTime, int missesCount, int missesSent);
@@ -262,21 +266,21 @@ class IncrementalServer {
 
     static constexpr auto kChunkFlushSize = 31 * kBlockSize;
 
-    std::vector<char> pendingBlocksBuffer_;
-    char* pendingBlocks_ = nullptr;
+    // Space for a ChunkHeader, then the blocks to send in one chunk.
+    std::vector<char> pendingBlocks_;
 
     // True when client notifies that all the data has been received
     bool servingComplete_ = false;
 };
 
-bool IncrementalServer::SkipToRequest(void* buffer, size_t* size, bool blocking) {
+auto IncrementalServer::SkipToRequest(std::span<char> buffer, bool blocking) -> SkipResult {
     while (true) {
         // Looking for INCR magic.
         bool magic_found = false;
         int bcur = 0;
         int bsize = buffer_.size();
         for (bcur = 0; bcur + 4 < bsize; ++bcur) {
-            uint32_t magic = be32toh(*(uint32_t*)(buffer_.data() + bcur));
+            MagicType magic = getBigEndian<int32_t>(buffer_, bcur);
             if (magic == INCR) {
                 magic_found = true;
                 break;
@@ -285,42 +289,41 @@ bool IncrementalServer::SkipToRequest(void* buffer, size_t* size, bool blocking)
 
         if (bcur > 0) {
             // output the rest.
-            (void)WriteFdExactly(output_fd_, buffer_.data(), bcur);
+            (void)WriteFdExactly(output_fd_, std::span<const char>(buffer_).first(bcur));
             erase_buffer_head(bcur);
         }
 
-        if (magic_found && buffer_.size() >= *size + sizeof(INCR)) {
+        if (magic_found && buffer_.size() >= buffer.size() + sizeof(INCR)) {
             // fine, return
-            memcpy(buffer, buffer_.data() + sizeof(INCR), *size);
-            erase_buffer_head(*size + sizeof(INCR));
-            return true;
+            copy_bytes(buffer, std::span<const char>(buffer_).subspan(sizeof(INCR), buffer.size()));
+            erase_buffer_head(buffer.size() + sizeof(INCR));
+            return SkipResult::Found;
         }
 
         adb_pollfd pfd = {adb_fd_.get(), POLLIN, 0};
-        auto res = adb_poll(&pfd, 1, blocking ? kPollTimeoutMillis : 0);
+        auto res = adb_poll(out_param(pfd), 1, blocking ? kPollTimeoutMillis : 0);
 
         if (res != 1) {
             auto err = errno;
-            (void)WriteFdExactly(output_fd_, buffer_.data(), buffer_.size());
+            (void)WriteFdExactly(output_fd_, buffer_);
             if (res < 0) {
                 DLOG(INCREMENTAL) << android::base::StringPrintf("Failed to poll: %s",
-                                                                 strerror(err));
-                return false;
+                                                                 errno_str(err).c_str());
+                return SkipResult::Closed;
             }
             if (blocking) {
                 fprintf(stderr, "Timed out waiting for data from device.\n");
             }
             if (blocking && servingComplete_) {
                 // timeout waiting from client. Serving is complete, so quit.
-                return false;
+                return SkipResult::Closed;
             }
-            *size = 0;
-            return true;
+            return SkipResult::None;
         }
 
         bsize = buffer_.size();
         buffer_.resize(kReadBufferSize);
-        int r = adb_read(adb_fd_, buffer_.data() + bsize, kReadBufferSize - bsize);
+        int r = ReadFd(adb_fd_, std::span<char>(buffer_).subspan(bsize));
         if (r > 0) {
             buffer_.resize(bsize + r);
             continue;
@@ -338,50 +341,51 @@ bool IncrementalServer::SkipToRequest(void* buffer, size_t* size, bool blocking)
         break;
     }
     // socket is closed. print remaining messages
-    WriteFdExactly(output_fd_, buffer_.data(), buffer_.size());
-    return false;
+    WriteFdExactly(output_fd_, buffer_);
+    return SkipResult::Closed;
 }
 
 std::optional<RequestCommand> IncrementalServer::ReadRequest(bool blocking) {
-    uint8_t commandBuf[sizeof(RequestCommand)];
-    auto size = sizeof(commandBuf);
-    if (!SkipToRequest(&commandBuf, &size, blocking)) {
-        return {{DESTROY}};
-    }
-    if (size < sizeof(RequestCommand)) {
-        return {};
-    }
+    std::array<char, RequestCommand::kSize> commandBuf{};
     RequestCommand request;
-    request.request_type = readBigEndian<RequestType>(&commandBuf[0]);
-    request.file_id = readBigEndian<FileId>(&commandBuf[2]);
-    request.block_idx = readBigEndian<BlockIdx>(&commandBuf[4]);
+    switch (SkipToRequest(commandBuf, blocking)) {
+        case SkipResult::Closed:
+            request.request_type = DESTROY;
+            return request;
+        case SkipResult::None:
+            return std::nullopt;
+        case SkipResult::Found:
+            break;
+    }
+    request.request_type = getBigEndian<RequestType>(commandBuf, 0);
+    request.file_id = getBigEndian<FileId>(commandBuf, 2);
+    request.block_idx = getBigEndian<BlockIdx>(commandBuf, 4);
     return request;
 }
 
 bool IncrementalServer::SendTreeBlocksForDataBlock(const FileId fileId, const BlockIdx blockIdx) {
-    auto& file = files_[fileId];
-    if (!file.hasTree()) {
+    if (!files_[fileId].hasTree()) {
         return true;
     }
-    const int32_t data_block_count = numBytesToNumBlocks(file.size);
+    const int32_t data_block_count = numBytesToNumBlocks(files_[fileId].size);
 
-    const int32_t total_nodes_count(file.sentTreeBlocks.size());
+    const int32_t total_nodes_count(files_[fileId].sentTreeBlocks.size());
     const int32_t leaf_nodes_count = (data_block_count + kHashesPerBlock - 1) / kHashesPerBlock;
 
     const int32_t leaf_nodes_offset = total_nodes_count - leaf_nodes_count;
 
     // Leaf level, sending only 1 block.
     const int32_t leaf_idx = leaf_nodes_offset + blockIdx / kHashesPerBlock;
-    if (file.sentTreeBlocks[leaf_idx]) {
+    if (files_[fileId].sentTreeBlocks[leaf_idx]) {
         return true;
     }
     if (!SendTreeBlock(fileId, blockIdx, leaf_idx)) {
         return false;
     }
-    file.sentTreeBlocks[leaf_idx] = true;
+    files_[fileId].sentTreeBlocks[leaf_idx] = true;
 
     // Non-leaf, sending EVERYTHING. This should be done only once.
-    if (leaf_nodes_offset == 0 || file.sentTreeBlocks[0]) {
+    if (leaf_nodes_offset == 0 || files_[fileId].sentTreeBlocks[0]) {
         return true;
     }
 
@@ -389,7 +393,7 @@ bool IncrementalServer::SendTreeBlocksForDataBlock(const FileId fileId, const Bl
         if (!SendTreeBlock(fileId, blockIdx, i)) {
             return false;
         }
-        file.sentTreeBlocks[i] = true;
+        files_[fileId].sentTreeBlocks[i] = true;
     }
     return true;
 }
@@ -397,35 +401,35 @@ bool IncrementalServer::SendTreeBlocksForDataBlock(const FileId fileId, const Bl
 bool IncrementalServer::SendTreeBlock(FileId fileId, int32_t fileBlockIdx, BlockIdx blockIdx) {
     const auto& file = files_[fileId];
 
-    BlockBuffer buffer;
-    const int64_t bytesRead = file.ReadTreeBlock(blockIdx, buffer.data);
+    std::array<char, kBlockSize> data{};
+    const int64_t bytesRead = file.ReadTreeBlock(blockIdx, data);
     if (bytesRead <= 0) {
-        fprintf(stderr, "Failed to get data for %s.idsig at blockIdx=%d.\n", file.filepath,
+        fprintf(stderr, "Failed to get data for %s.idsig at blockIdx=%d.\n", file.filepath.c_str(),
                 blockIdx);
         return false;
     }
 
-    buffer.header.compression_type = kCompressionNone;
-    buffer.header.block_type = kTypeHash;
-    buffer.header.file_id = toBigEndian(fileId);
-    buffer.header.block_size = toBigEndian(int16_t(bytesRead));
-    buffer.header.block_idx = toBigEndian(blockIdx);
+    ResponseHeader header;
+    header.compression_type = kCompressionNone;
+    header.block_type = kTypeHash;
+    header.file_id = fileId;
+    header.block_size = int16_t(bytesRead);
+    header.block_idx = blockIdx;
 
-    Send(&buffer, ResponseHeader::responseSizeFor(bytesRead), /*flush=*/false);
+    Send(header, std::span<const char>(data).first(bytesRead), /*flush=*/false);
 
     return true;
 }
 
 auto IncrementalServer::SendDataBlock(FileId fileId, BlockIdx blockIdx, bool flush) -> SendResult {
-    auto& file = files_[fileId];
-    if (blockIdx >= static_cast<long>(file.sentBlocks.size())) {
+    if (blockIdx >= static_cast<long>(files_[fileId].sentBlocks.size())) {
         // may happen as we schedule some extra blocks for reported page misses
         DLOG(INCREMENTAL) << android::base::StringPrintf("Skipped reading file %s at block %" PRId32
                                                          " (past end).",
-                                                         file.filepath, blockIdx);
+                                                         files_[fileId].filepath.c_str(), blockIdx);
         return SendResult::Skipped;
     }
-    if (file.sentBlocks[blockIdx]) {
+    if (files_[fileId].sentBlocks[blockIdx]) {
         return SendResult::Skipped;
     }
 
@@ -433,42 +437,36 @@ auto IncrementalServer::SendDataBlock(FileId fileId, BlockIdx blockIdx, bool flu
         return SendResult::Error;
     }
 
-    BlockBuffer raw;
-    bool isZipCompressed = false;
-    const int64_t bytesRead = file.ReadDataBlock(blockIdx, raw.data, &isZipCompressed);
+    File& file = files_[fileId];
+    std::array<char, kBlockSize> raw{};
+    const int64_t bytesRead = file.ReadDataBlock(blockIdx, raw);
     if (bytesRead < 0) {
-        fprintf(stderr, "Failed to get data for %s at blockIdx=%d (%d).\n", file.filepath, blockIdx,
+        fprintf(stderr, "Failed to get data for %s at blockIdx=%d (%d).\n", file.filepath.c_str(), blockIdx,
                 errno);
         return SendResult::Error;
     }
 
-    BlockBuffer<kCompressBound> compressed;
-    int16_t compressedSize = 0;
-    if (!isZipCompressed) {
-        compressedSize = LZ4_compress_default(raw.data, compressed.data, bytesRead, kCompressBound);
-    }
-    int16_t blockSize;
-    ResponseHeader* header;
+    std::span<const char> data = std::span<const char>(raw).first(bytesRead);
+    std::array<char, kCompressBound> compressed{};
+    const int compressedSize = CompressLz4(data, compressed);
+    ResponseHeader header;
     if (compressedSize > 0 && compressedSize < kCompressedSizeMax) {
         ++compressed_;
-        blockSize = compressedSize;
-        header = &compressed.header;
-        header->compression_type = kCompressionLZ4;
+        header.compression_type = kCompressionLZ4;
+        data = std::span<const char>(compressed).first(compressedSize);
     } else {
         ++uncompressed_;
-        blockSize = bytesRead;
-        header = &raw.header;
-        header->compression_type = kCompressionNone;
+        header.compression_type = kCompressionNone;
     }
 
-    header->block_type = kTypeData;
-    header->file_id = toBigEndian(fileId);
-    header->block_size = toBigEndian(blockSize);
-    header->block_idx = toBigEndian(blockIdx);
+    header.block_type = kTypeData;
+    header.file_id = fileId;
+    header.block_size = static_cast<BlockSize>(data.size());
+    header.block_idx = blockIdx;
 
     file.sentBlocks[blockIdx] = true;
     file.sentBlocksCount += 1;
-    Send(header, ResponseHeader::responseSizeFor(blockSize), flush);
+    Send(header, data, flush);
 
     return SendResult::Sent;
 }
@@ -476,11 +474,7 @@ auto IncrementalServer::SendDataBlock(FileId fileId, BlockIdx blockIdx, bool flu
 bool IncrementalServer::SendDone() {
     ResponseHeader header;
     header.file_id = -1;
-    header.block_type = 0;
-    header.compression_type = 0;
-    header.block_idx = 0;
-    header.block_size = 0;
-    Send(&header, sizeof(header), true);
+    Send(header, {}, true);
     return true;
 }
 
@@ -489,53 +483,55 @@ void IncrementalServer::RunPrefetching() {
 
     int blocksToSend = kPrefetchBlocksPerIteration;
     while (!prefetches_.empty() && blocksToSend > 0) {
-        auto& prefetch = prefetches_.front();
-        const auto& file = *prefetch.file;
-        const auto& priority_blocks = file.PriorityBlocks();
-        if (!priority_blocks.empty()) {
-            for (auto& i = prefetch.priorityIndex;
-                 blocksToSend > 0 && i < (BlockIdx)priority_blocks.size(); ++i) {
-                if (auto res = SendDataBlock(file.id, priority_blocks[i]);
-                    res == SendResult::Sent) {
-                    --blocksToSend;
-                } else if (res == SendResult::Error) {
-                    fprintf(stderr, "Failed to send priority block %" PRId32 "\n", i);
-                }
+        // A copy, put back below: SendDataBlock could change prefetches_ as far as the checker knows.
+        PrefetchState prefetch = prefetches_.front();
+        prefetches_.pop_front();
+        const FileId fileId = static_cast<FileId>(prefetch.file);
+        for (auto& i = prefetch.priorityIndex; blocksToSend > 0 && i < prefetch.priorityEnd; ++i) {
+            const BlockIdx block = files_[prefetch.file].PriorityBlocks()[i];
+            if (auto res = SendDataBlock(fileId, block); res == SendResult::Sent) {
+                --blocksToSend;
+            } else if (res == SendResult::Error) {
+                fprintf(stderr, "Failed to send priority block %" PRId32 "\n", i);
             }
         }
         for (auto& i = prefetch.overallIndex; blocksToSend > 0 && i < prefetch.overallEnd; ++i) {
-            if (auto res = SendDataBlock(file.id, i); res == SendResult::Sent) {
+            if (auto res = SendDataBlock(fileId, i); res == SendResult::Sent) {
                 --blocksToSend;
             } else if (res == SendResult::Error) {
                 fprintf(stderr, "Failed to send block %" PRId32 "\n", i);
             }
         }
-        if (prefetch.done()) {
-            prefetches_.pop_front();
+        if (!prefetch.done()) {
+            prefetches_.push_front(prefetch);
         }
+
     }
 }
 
-void IncrementalServer::Send(const void* data, size_t size, bool flush) {
-    pendingBlocks_ = std::copy_n(static_cast<const char*>(data), size, pendingBlocks_);
-    if (flush || pendingBlocks_ - pendingBlocksBuffer_.data() > kChunkFlushSize) {
+void IncrementalServer::Send(const ResponseHeader& header, std::span<const char> data,
+                             bool flush) {
+    for (char c : header.toBytes()) pendingBlocks_.push_back(c);
+    const size_t offset = pendingBlocks_.size();
+    pendingBlocks_.resize(offset + data.size());
+    copy_bytes(std::span<char>(pendingBlocks_).subspan(offset), data);
+    if (flush || pendingBlocks_.size() > kChunkFlushSize) {
         Flush();
     }
 }
 
 void IncrementalServer::Flush() {
-    auto dataBytes = pendingBlocks_ - (pendingBlocksBuffer_.data() + sizeof(ChunkHeader));
+    const size_t dataBytes = pendingBlocks_.size() - sizeof(ChunkHeader);
     if (dataBytes == 0) {
         return;
     }
 
-    *(ChunkHeader*)pendingBlocksBuffer_.data() = toBigEndian<int32_t>(dataBytes);
-    auto totalBytes = sizeof(ChunkHeader) + dataBytes;
-    if (!WriteFdExactly(adb_fd_, pendingBlocksBuffer_.data(), totalBytes)) {
-        fprintf(stderr, "Failed to write %d bytes\n", int(totalBytes));
+    putBigEndian(pendingBlocks_, 0, static_cast<ChunkHeader>(dataBytes));
+    if (!WriteFdExactly(adb_fd_, pendingBlocks_)) {
+        fprintf(stderr, "Failed to write %d bytes\n", int(pendingBlocks_.size()));
     }
-    sentSize_ += totalBytes;
-    pendingBlocks_ = pendingBlocksBuffer_.data() + sizeof(ChunkHeader);
+    sentSize_ += pendingBlocks_.size();
+    pendingBlocks_.resize(sizeof(ChunkHeader));
 }
 
 bool IncrementalServer::ServingComplete(std::optional<TimePoint> startTime, int missesCount,
@@ -618,16 +614,16 @@ bool IncrementalServer::Serve() {
 
                     if (ADB_TRACE_IS_ON(INCREMENTAL, android::base::DEBUG)) {
                         auto& file = files_[fileId];
-                        auto posP = std::find(file.PriorityBlocks().begin(),
-                                              file.PriorityBlocks().end(), blockIdx);
+                        const std::vector<BlockIdx>& priority = file.PriorityBlocks();
+                        int position = -1;
+                        for (size_t i = 0; i < priority.size() && position == -1; ++i) {
+                            if (priority[i] == blockIdx) position = int(i);
+                        }
                         DLOG(INCREMENTAL) << android::base::StringPrintf(
                                 "\tMISSING BLOCK: reading file %d block %04d (in priority: %d of "
                                 "%d)",
                                 (int)fileId, (int)blockIdx,
-                                posP == file.PriorityBlocks().end()
-                                        ? -1
-                                        : int(posP - file.PriorityBlocks().begin()),
-                                int(file.PriorityBlocks().size()));
+                                position, int(priority.size()));
                     }
 
                     if (auto res = SendDataBlock(fileId, blockIdx, true);
@@ -671,7 +667,7 @@ bool IncrementalServer::Serve() {
     }
 }
 
-static std::pair<unique_fd, int64_t> open_fd(const char* filepath) {
+__unsafe static std::pair<unique_fd, int64_t> open_fd(const char* filepath) {
     struct stat st;
     if (stat(filepath, &st)) {
         error_exit("inc-server: failed to stat input file '%s'.", filepath);
@@ -685,7 +681,7 @@ static std::pair<unique_fd, int64_t> open_fd(const char* filepath) {
     return {std::move(fd), st.st_size};
 }
 
-static std::pair<unique_fd, int64_t> open_signature(int64_t file_size, const char* filepath) {
+__unsafe static std::pair<unique_fd, int64_t> open_signature(int64_t file_size, const char* filepath) {
     std::string signature_file(filepath);
     signature_file += IDSIG;
 

@@ -16,11 +16,14 @@
 
 #pragma once
 
+#include "safe_cxx.h"
+
 namespace incremental {
 
 // Expecting arguments like:
 // {FILE1 FILE2 ...}
 // Where FILE* are files to serve.
-bool serve(int connection_fd, int output_fd, int argc, const char** argv);
+// Trusted: argv is a C array of argc strings.
+__unsafe bool serve(int connection_fd, int output_fd, int argc, const char** argv);
 
 }  // namespace incremental
