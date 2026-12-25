@@ -435,3 +435,177 @@ keeps the argument types to numbers and C strings). `Block()` inside an `__unsaf
 ### G3. COVERAGE NOTE: what the checker did not see
 R2's `back()` on an empty string and R4's loop are outside its model (bounds are hardened libc++'s job;
 termination is not checked). R1 and R3 it pointed near: it refused the raw buffer, not the missing bound.
+||||||| b046ac0f
+
+
+# pairing_connection.cpp under -fsafe-cxx
+
+Branch `safe-cxx-pairing`: fixes in 3b91fb60, e075177c, 93d3de2a, e035c730, eef9dcf7 (made on the
+original structure, before the port), port in d86d4f6c. Original line numbers are from 451297c;
+"port:" lines are from this branch. New header: `pairing_connection/pairing_header.h` (the wire
+header parse and build, split out so the difftest can include it). No other file changed.
+
+The file has one thread of its own: `Start()` (451297c:291) spawns the worker `StartWorker()` (407),
+which does the TLS handshake, SPAKE2 and PeerInfo exchange with blocking reads and then calls the
+result callback. The other side of every race below is whoever destroys the ctx:
+`pairing_connection_destroy` from PairingServerCtx::ConnectionEventsWorker (pairing_server.cpp:389
+`connections_.clear()`, 403 `erase`), from `~PairingClientImpl` (client/pairing/pairing_client.cpp:99),
+or at the end of `adb_wifi_pair_device`.
+
+## Counts
+
+| | |
+|---|---|
+| checker errors located in pairing_connection.cpp, 451297c | 219 (114 of them from absl's LOG macro, finding P5) |
+| after the LOG fix (3b91fb60) | 105 |
+| after the port | 0 |
+| checker errors in pairing_header.h | 0 |
+| `__unsafe` classes | 3: `TlsChannel`, `PairingAuth`, `PairingCApi` |
+| `__unsafe` functions | 24: 3 free, `Sock` 3, `Sink` 2, `TlsChannel` 6, `PairingAuth` 7, `PairingCApi` 3 |
+| `__unsafe { }` blocks | 0 |
+| plain build (checker clang without -fsafe-cxx; Homebrew clang with the compile_commands line, -Wall) | 0 errors, 0 warnings |
+| planted errors in checked bodies (pointer arithmetic in Run, `[&worker]` thread capture, dangling view) | all 3 reported, so the bodies are checked |
+| lifecycle repro (`adb-wt/pairing_lifecycle_repro.cpp`: real ctx, fake plaintext TLS, identity pairing_auth, socketpair) | 3b91fb60: 3 of 7 checks fail; port: 0 fail |
+| same under TSan | 3b91fb60: data race on `fd_` (dtor 161 vs NotifyResult 273); port: clean |
+| header difftest (`adb-wt/pairing_header_difftest.cpp`, 2M random 6-byte inputs, old struct cast vs pairing_header.h, parse and build) | 0 diffs; planted `>=` payload bound: 8102 diffs; planted encode byte swap: 490592 diffs |
+| pairing_connection_test.cpp | not run: not in this CMake build (needs gtest and a built boringssl) |
+
+## Port shape
+
+The worker no longer runs on `this`. `PairingWorker` owns the password, PeerInfo bytes, cert, key,
+the callback (`Sink`) and a `std::shared_ptr<const Sock>`, and is moved into a `std::jthread`. The
+ctx keeps only a copy of the socket pointer so its destructor can `Shutdown()` it before the join;
+the fd closes when the last owner lets go, which is after the join. TLS and SPAKE2 live in locals of
+`Run()`. The state enum is gone (nothing read it after the CAS); `Start` claims the one start with an
+`atomic<bool>`. Header bytes are built and parsed byte by byte (`pairing_header.h`) instead of by
+casting a packed struct.
+
+Behavior differences, all deliberate: the TLS connection is destroyed by the worker right after the
+callback, so its close_notify goes out on a live socket (at 451297c it was written after the fd was
+closed, P2); the callback gets a pointer to a copy of the PeerInfo instead of a ctx member (both
+callers copy it before returning); `Start` takes the fd only after the CAS (P3); a PeerInfo without
+a NUL is refused (P4).
+
+## __unsafe sites (port lines)
+
+| Line | What | Why |
+|---|---|---|
+| 66, 70 | `copy_bytes`, `peer_info_bytes` | the C API hands in pointer + length and a `PeerInfo*` |
+| 75 | `packet_type_valid` | protobuf's generated `Type_IsValid` is not listed |
+| 83, 84, 91 | `Sock` ctor, dtor, `Shutdown` | adopts and closes the fd number; `shutdown(2)` |
+| 106, 110 | `Sink` ctor, `Notify` | the C callback and `void*` are kept as `uintptr_t` (G2) and called with a `PeerInfo*` |
+| 128-158 | `TlsChannel` | `tls::TlsConnection` is unlisted and takes `string_view`s over byte vectors |
+| 166-205 | `PairingAuth` | pairing_auth's C API takes raw buffers; `Decrypt` relies on `SafeDecryptedSize` for the output size |
+| 541-564 | `PairingCApi` | `new`/`delete` of the ctx for the C API (sockets finding 12) |
+
+## Findings
+
+### P1. REAL BUG: the destructor closes the fd the worker is still using (451297c:159-165; fixed in e075177c)
+Threads: the worker (`StartWorker`, 407) and the destroying thread (ConnectionEventsWorker or the
+pairing client's owner). Shared state: `fd_`, and the fd number that `tls_` holds as a
+`borrowed_fd`. `~PairingConnectionCtx` does `fd_.reset()` then `thread_.join()`. Three effects:
+(a) data race: NotifyResult (273) reads `fd_.get()` while the dtor writes it, so the callback gets
+-1 instead of the connection's number. Reproduced: TSan reports it, and the repro's callback gets -1.
+(b) the number is free while the worker and SSL still use it: an `accept4` on the pairing server's
+other thread can reuse it, and the worker's next SSL read or write goes to another client's
+connection. By reading. (c) on Linux, `close()` does not wake a thread blocked in `read()` on that
+socket (close(2), "it is probably unwise to close file descriptors while they may be in use by
+system calls in other threads"), so the join waits until the peer sends or hangs up. On a
+successful pairing the server runs `connections_.clear()` before it calls the result callback
+(pairing_server.cpp:389-396), so a second LAN client that connects to the pairing port and sends
+nothing holds the device's pairing result back for as long as it stays connected. By reading
+only: on macOS, where I could run it, `close()` does wake the reader (standalone test), so (c)
+needs a Linux run. Fix: `shutdown(SHUT_RDWR)` to wake the worker, join, then close.
+The checker pointed at the thread lambda (`[this]` "borrows and may outlive the call", 291); the
+close/join order I found while moving the state into the thread. In the port it cannot be written:
+checked code cannot close a number, and the socket is shared, so it closes only after both sides
+are done.
+
+### P2. REAL BUG: SSL_shutdown writes to the fd after it is closed, every time (451297c:159-165, 146-148; fixed in eef9dcf7)
+After the dtor body, members are destroyed in reverse order: `fd_` is already closed, then
+`~TlsConnectionImpl` calls `SSL_shutdown` (tls_connection.cpp:99-103), which writes a close_notify
+alert to the fd number. If another thread opened a descriptor in between, the alert lands in it: on
+the host that is the adb server, with transports and client sockets opening all the time.
+Deterministic order, not a race: it happens on every destroy after a handshake. Reproduced: the
+fake TLS checks `fcntl(F_GETFD)` in its destructor; at 3b91fb60 and after e075177c the fd is
+already closed, after eef9dcf7 and in the port it is open. Found while reviewing the rewrite, not
+pointed at by the checker.
+
+### P3. REAL BUG (latent): a refused second `Start()` closes the running connection's fd (451297c:281-286; fixed in 93d3de2a)
+`fd_.reset(fd)` runs before the CAS, so a second `Start` closes the fd the worker uses (P1 again)
+and keeps the new one although it returns false; pairing_server.cpp:379 then closes that fd too
+(`ufd.reset(fd)` on false), a double close. No caller starts a ctx twice. Found while porting Start.
+
+### P4. REAL BUG: a peer's PeerInfo without a NUL is read past its end by both callers (451297c:395-401; fixed in e035c730)
+The decrypted PeerInfo is checked only for size. pairing_server.cpp:319 builds
+`std::string(reinterpret_cast<const char*>(peer_info->data))` and adb_wifi.cpp:253 does the same for
+the device GUID, so 8191 non-NUL bytes make `strlen` run off the struct (into the ctx's later
+fields on the server side, the stack on the host). The peer must know the pairing code (it is after
+SPAKE2). Reproduced in the repro (an unterminated PeerInfo was delivered at 3b91fb60, refused after
+e035c730); the over-read itself is by reading. The checker refused the `memcpy` at 401; the missing
+check I found reviewing what the copy feeds.
+
+### P5. BUILD BUG: this file's LOG is absl's, not libbase's (fixed in 3b91fb60)
+Homebrew's protobuf is built with abseil, and `pairing.pb.h` pulls in `absl/log/log.h`, whose `LOG`
+replaces libbase's (included earlier). In this android-tools build every LOG here goes to absl's
+stderr sink, not the adb log, and `LOG(FATAL)` goes through absl. The checker pointed at it: 114
+"not on the Safe C++ library list" errors naming `LogMessage`, `Voidify`, `InternalStream`, which
+are absl's. Other adb files that include a `.pb.h` after `logging.h` likely have the same issue (not
+checked). AOSP's protobuf-lite has no absl, so it is specific to this build.
+
+### P6. REAL BUG (latent UB): misaligned 32-bit load of the payload size (451297c:242)
+`ntohl(*(reinterpret_cast<uint32_t*>(p)))` with `p` two bytes into a vector. Reproduced with
+UBSan (`-fsanitize=alignment`, "load of misaligned address"); harmless on x86 and arm64. The port
+assembles the bytes. Checker pointed at it (reinterpret_cast).
+
+### P7. REAL BUG (latent, big-endian only): CheckHeaderType compares the enum's first byte (451297c:263)
+`*reinterpret_cast<uint8_t*>(&expected_type)` reads the low byte only on little-endian; on a
+big-endian host it reads 0 and PEER_INFO never matches. No big-endian Android target. Checker
+pointed at it; the port uses `static_cast`.
+
+### P8. REAL BUG (not fixed, outside the file): the host's result waiter is used after it is gone (client/adb_wifi.cpp:53-65, 226-241)
+`PairingResultWaiter::OnResult` (worker thread) sets `is_valid_`, unlocks, then calls
+`p->cv_.notify_one()`. The waiting thread (`adb_wifi_pair_device`) can wake in between (spurious
+wakeup, or the lock release with the predicate already true), return, and destroy `waiter` (it is
+declared after `client`, so it dies first), and the worker's `notify_one` then runs on a destroyed
+condition variable. By reading. Fix: notify under the lock, or declare the waiter before the client.
+
+### Callback lifetime, destructor order, stop vs start
+The callback cannot run after `pairing_connection_destroy` returns: it runs on the worker, which the
+destructor joins. It does run during the destructor, which the header promises ("cb is guaranteed
+to be invoked, even if you destroy the ctx"); the server's callback touches only `conn_mutex_` and
+the write queue, which outlive `connections_` (pairing_server.cpp:89, 105 are declared before 108,
+and `~PairingServerCtx` joins its own threads first). A callback that destroyed its own ctx would
+join the worker from itself and `std::terminate`; no caller does. There is no `stop()`: destroying
+is stopping, and both callers start and destroy a ctx on the same thread, so stop cannot race start.
+
+### F1. FALSE POSITIVE: "non-null member `tls_` possibly null" and fields without defaults (451297c:153)
+`tls_` is set in SetupTlsConnection before any use and checked for null there. Style only; in the
+port the TLS object is a local.
+
+## Checker gaps
+
+### G1. A trusted object's non-const member is assumed to keep every argument (T11)
+`tls.WriteFully(header::Encode(h))` was refused (a temporary "does not live long enough"), and
+passing `tls` and `auth` to one function was refused as overlapping, because each non-const member
+of a `class __unsafe` may store a borrow of its arguments. There is no way to say a parameter is not
+retained. The port makes the TLS and SPAKE2 methods `const` (their session state is invisible to
+checked code, T6 b) and passes owned copies (`Bytes` by value) to the constructors. That is a
+promise stretched, not a proof.
+
+### G2. A checked class cannot hold a trusted object, even one marked `[[gsl::Owner]]`
+`std::shared_ptr<const Sock>` was refused as "a field holding a raw pointer" while `Sock` was a
+`class __unsafe [[gsl::Owner]]` holding only an `android::base::unique_fd`, and so was a trusted
+`Sink`. The port makes `Sock` a plain class with an `int` and `__unsafe` members, and `Sink` keeps
+the callback and `void*` as `uintptr_t`. The integer round trip hides the pointer from every rule:
+nothing would stop a `Sink` outliving its `opaque`.
+
+### G3. Nothing ties a C callback's `opaque` to the thread that calls it
+P8 and the self-destroy hazard are both about what `opaque` points to on the worker thread. The
+checker sees an integer. A way to declare "this callback and its argument go to another thread"
+at the trusted `Sink` (like transport.cpp's G4) would let it ask for Send on what `opaque` names.
+
+### G4. OS semantics are out of reach (P1 c)
+That `close()` does not wake a blocked reader on Linux is not something a type rule sees. The port
+is right because checked code cannot close a number at all and the socket is shared until both
+sides finish; the `Shutdown()` call that makes the destructor prompt is still a trusted promise.
