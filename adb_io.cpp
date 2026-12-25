@@ -17,6 +17,7 @@
 #include "sysdeps.h"
 #include "adb_io.h"
 
+#include <ctype.h>
 #include <unistd.h>
 
 #if !ADB_HOST
@@ -53,7 +54,16 @@ bool ReadProtocolString(borrowed_fd fd, std::string* s, std::string* error) {
     }
     buf[4] = 0;
 
-    unsigned long len = strtoul(buf, nullptr, 16);
+    // Exactly four hex digits. strtoul also takes a sign, spaces and "0x", and "-001" is ULONG_MAX.
+    unsigned long len = 0;
+    for (int i = 0; i < 4; ++i) {
+        const unsigned char c = buf[i];
+        if (!isxdigit(c)) {
+            *error = "protocol fault (bad status length)";
+            return false;
+        }
+        len = len * 16 + (isdigit(c) ? c - '0' : (tolower(c) - 'a') + 10);
+    }
     s->resize(len, '\0');
     if (!ReadFdExactly(fd, &(*s)[0], len)) {
         *error = perror_str("protocol fault (couldn't read status message)");
