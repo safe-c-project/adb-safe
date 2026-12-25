@@ -40,55 +40,55 @@
 #define ID_QUIT MKID('Q', 'U', 'I', 'T')
 
 struct SyncRequest {
-    uint32_t id;           // ID_STAT, et cetera.
-    uint32_t path_length;  // <= 1024
+    uint32_t id = 0;           // ID_STAT, et cetera.
+    uint32_t path_length = 0;  // <= 1024
     // Followed by 'path_length' bytes of path (not NUL-terminated).
 } __attribute__((packed));
 
 struct __attribute__((packed)) sync_stat_v1 {
-    uint32_t id;
-    uint32_t mode;
-    uint32_t size;
-    uint32_t mtime;
+    uint32_t id = 0;
+    uint32_t mode = 0;
+    uint32_t size = 0;
+    uint32_t mtime = 0;
 };
 
 struct __attribute__((packed)) sync_stat_v2 {
-    uint32_t id;
-    uint32_t error;
-    uint64_t dev;
-    uint64_t ino;
-    uint32_t mode;
-    uint32_t nlink;
-    uint32_t uid;
-    uint32_t gid;
-    uint64_t size;
-    int64_t atime;
-    int64_t mtime;
-    int64_t ctime;
+    uint32_t id = 0;
+    uint32_t error = 0;
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint32_t mode = 0;
+    uint32_t nlink = 0;
+    uint32_t uid = 0;
+    uint32_t gid = 0;
+    uint64_t size = 0;
+    int64_t atime = 0;
+    int64_t mtime = 0;
+    int64_t ctime = 0;
 };
 
 struct __attribute__((packed)) sync_dent_v1 {
-    uint32_t id;
-    uint32_t mode;
-    uint32_t size;
-    uint32_t mtime;
-    uint32_t namelen;
+    uint32_t id = 0;
+    uint32_t mode = 0;
+    uint32_t size = 0;
+    uint32_t mtime = 0;
+    uint32_t namelen = 0;
 };  // followed by `namelen` bytes of the name.
 
 struct __attribute__((packed)) sync_dent_v2 {
-    uint32_t id;
-    uint32_t error;
-    uint64_t dev;
-    uint64_t ino;
-    uint32_t mode;
-    uint32_t nlink;
-    uint32_t uid;
-    uint32_t gid;
-    uint64_t size;
-    int64_t atime;
-    int64_t mtime;
-    int64_t ctime;
-    uint32_t namelen;
+    uint32_t id = 0;
+    uint32_t error = 0;
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint32_t mode = 0;
+    uint32_t nlink = 0;
+    uint32_t uid = 0;
+    uint32_t gid = 0;
+    uint64_t size = 0;
+    int64_t atime = 0;
+    int64_t mtime = 0;
+    int64_t ctime = 0;
+    uint32_t namelen = 0;
 };  // followed by `namelen` bytes of the name.
 
 enum SyncFlag : uint32_t {
@@ -111,28 +111,31 @@ enum class CompressionType {
 // send_v2 sends just the path in the first request, and then sends another syncmsg (with the
 // same ID!) with details.
 struct __attribute__((packed)) sync_send_v2 {
-    uint32_t id;
-    uint32_t mode;
-    uint32_t flags;
+    uint32_t id = 0;
+    uint32_t mode = 0;
+    uint32_t flags = 0;
 };
 
 // Likewise, recv_v1 just sent the path without any accompanying data.
 struct __attribute__((packed)) sync_recv_v2 {
-    uint32_t id;
-    uint32_t flags;
+    uint32_t id = 0;
+    uint32_t flags = 0;
 };
 
 struct __attribute__((packed)) sync_data {
-    uint32_t id;
-    uint32_t size;
+    uint32_t id = 0;
+    uint32_t size = 0;
 };  // followed by `size` bytes of data.
 
 struct __attribute__((packed)) sync_status {
-    uint32_t id;
-    uint32_t msglen;
+    uint32_t id = 0;
+    uint32_t msglen = 0;
 };  // followed by `msglen` bytes of error message, if id == ID_FAIL.
 
+// Only daemon and other unchecked code uses this: a union reads bytes as whichever member it names.
+#ifndef __SAFE_CXX__
 union syncmsg {
+    syncmsg() : stat_v1() {}
     sync_stat_v1 stat_v1;
     sync_stat_v2 stat_v2;
     sync_dent_v1 dent_v1;
@@ -142,5 +145,6 @@ union syncmsg {
     sync_send_v2 send_v2_setup;
     sync_recv_v2 recv_v2_setup;
 };
+#endif
 
 #define SYNC_DATA_MAX (64 * 1024)

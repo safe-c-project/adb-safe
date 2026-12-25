@@ -32,6 +32,12 @@
 #include "safe_cxx.h"
 #include "sysdeps/uio.h"
 
+// Copies all of |from| to the start of |to|, which must have room for it.
+__unsafe inline void copy_bytes(std::span<char> to, std::span<const char> from) {
+    CHECK_LE(from.size(), to.size());
+    if (!from.empty()) memcpy(to.data(), from.data(), from.size());
+}
+
 // Essentially std::vector<char>, except without zero initialization or reallocation.
 // Features a position attribute to allow sequential read/writes for copying between Blocks.
 struct Block {
@@ -333,10 +339,10 @@ struct IOVector {
 //
 // Trusted: an object and its weak_ptrs point at each other, which no checked class may do.
 template <typename T>
-struct __unsafe enable_weak_from_this;
+struct ADB_OWNER enable_weak_from_this;
 
 template <typename T>
-struct __unsafe weak_ptr {
+struct ADB_OWNER weak_ptr {
     weak_ptr() = default;
     __unsafe explicit weak_ptr(T* ptr) { reset(ptr); }
     __unsafe weak_ptr(const weak_ptr& copy) { reset(copy.get()); }
@@ -367,7 +373,7 @@ struct __unsafe weak_ptr {
         return *this;
     }
 
-    __unsafe T* get() const {
+    __unsafe T* get() const ADB_LIFETIMEBOUND {
         CHECK_LOOPER_THREAD();
         return ptr_;
     }
@@ -380,8 +386,7 @@ struct __unsafe weak_ptr {
         }
 
         if (ptr_) {
-            ptr_->weak_ptrs_.erase(
-                    std::remove(ptr_->weak_ptrs_.begin(), ptr_->weak_ptrs_.end(), this));
+            std::erase_if(ptr_->weak_ptrs_, [this](const auto& weak) { return weak.get() == this; });
         }
 
         ptr_ = ptr;
@@ -396,7 +401,11 @@ struct __unsafe weak_ptr {
 };
 
 template <typename T>
-struct __unsafe enable_weak_from_this {
+struct ADB_OWNER enable_weak_from_this {
+    enable_weak_from_this() = default;
+    enable_weak_from_this(const enable_weak_from_this&) = delete;
+    enable_weak_from_this& operator=(const enable_weak_from_this&) = delete;
+
     __unsafe ~enable_weak_from_this() {
         if (!weak_ptrs_.empty()) {
             CHECK_LOOPER_THREAD();
@@ -407,7 +416,7 @@ struct __unsafe enable_weak_from_this {
         }
     }
 
-    __unsafe ::weak_ptr<T> weak() { return ::weak_ptr<T>(static_cast<T*>(this)); }
+    __unsafe ::weak_ptr<T> weak() ADB_LIFETIMEBOUND { return ::weak_ptr<T>(static_cast<T*>(this)); }
 
     __unsafe void schedule_deletion() {
         fdevent_run_on_looper([this]() { delete static_cast<T*>(this); });
@@ -415,5 +424,5 @@ struct __unsafe enable_weak_from_this {
 
   private:
     friend struct ::weak_ptr<T>;
-    std::vector<::weak_ptr<T>*> weak_ptrs_;
+    std::vector<UncheckedPtr<::weak_ptr<T>>> weak_ptrs_;
 };
