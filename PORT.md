@@ -1,35 +1,136 @@
 # Safe C++ port of adb
 
-Five files of adb (upstream 451297c) rewritten so they compile with no errors under the Safe C++
-checker (`-fsafe-cxx`), done to find bugs. Branch `safe-cxx-all`: first the plain bug fixes, each a
-minimal upstream-ready change against the original code, then the five port commits, then this file.
-Original line numbers below are from 451297c.
+adb's host client and server (upstream 451297c), with 28 source files that compile with no errors
+under the Safe C++ checker (`-fsafe-cxx`, compiler 0.5.29). The checked `adb` builds, links and runs.
+The plain build still works: `safe_cxx.h` defines the annotations away.
 
-## Counts (current compiler)
+- `safe-cxx-tools/CMakeLists.txt`: host build of adb and its unit tests. `-DADB_SAFE_CXX=ON` compiles
+  the files in `safe-cxx-tools/ported.txt` with `-fsafe-cxx`. The top of the file has the options.
+- `safe-cxx-tools/check.sh BUILDDIR [file...]`: checks files without building.
+- `safe-cxx-tools/test.sh BUILDDIR`: unit tests and regression tests.
+- `safe-cxx-tools/e2e.sh BUILDDIR`: the built `adb` against a fake device on loopback, port 5099.
+- `safe-cxx-tools/platform-headers.patch`: annotations for the libbase and cutils headers.
 
-Errors are those located in the file itself, from `-fsyntax-only -fsafe-cxx -isystem safe-cxx-std`
-with the file's compile_commands.json flags (`adb-wt/check.sh`). `__unsafe` counts are declaration
-lines (`adb-wt/unsafe_count.sh`).
+## Results
 
-| File | Errors at 451297c | Errors at the port | `__unsafe` functions | `__unsafe` classes | `__unsafe { }` blocks |
-|---|---|---|---|---|---|
-| sockets.cpp | 157 | 0 | 21 | 1 | 1 |
-| transport.cpp (+ transport.h) | 469 | 0 | 90 (+ 20 in transport.h) | 5 (+ 1) | 0 |
-| adb.cpp | 188 | 0 | 30 | 3 | 0 |
-| client/file_sync_client.cpp (+ file_sync_wire.h) | 295 | 0 (0) | 30 | 2 | 0 |
-| pairing_connection.cpp (+ pairing_header.h) | 219 | 0 (0) | 25 | 3 | 0 |
+| Check | Upstream | Port, plain build | Port, checked build |
+|---|---|---|---|
+| adb_test | 166 pass, 11 fail, 1 crashes | 174 pass, 4 fail | 174 pass, 4 fail |
+| key_test | 1 pass | 1 pass | 1 pass |
+| incremental_test (new) | 2 pass, 2 fail (bugs I1, I2) | 4 pass | 4 pass |
+| e2e.sh (connect, shell, exit codes, push, pull, ls, forward) | baseline | same output | same output |
 
-Every fix commit and every port commit compiles each file it touches with plain clang
-(`adb-wt/percommit.sh`). Full `ninja adb` fails before and after in unrelated crypto files
-(Homebrew openssl headers shadow boringssl). Differential tests at the tip: adb_core_difftest 0 diffs
-(a planted mutation: 44), file_sync_wire_difftest 0 diffs, pairing_header_difftest 0 diffs.
+- 4 failures are upstream's own on macOS, and are the same everywhere: `LocalSocketTest` `legacy_no_duplicate_okay_on_partial_writes`,
+  `deferred_ack_correctly_acks_flushed_bytes`, `empty_queue_flush_sends_no_acks` and
+  `deferred_ack_extreme_partial_read_credits`. `FdeventTest.timeout` also fails at times under load, on
+  upstream too.
+- The other 7 failures and the crash on upstream are regression tests for the bugs below. The crashing
+  one was run on its own.
+- `FdeventTest.smoke` (a million small messages) takes about 40 s of CPU on every build. The part of it
+  spent in adb rather than in the kernel is 6.6 s on upstream, 10.5 s in the plain build and 12.1 s in the
+  checked build. That is one run on a busy machine.
+- 5 of the tests skip themselves on macOS (3 vsock, `WriteFdExactly_ENOSPC`, `duplicate_fd`).
+- A dangling string_view and a use after `push_back` added to each of the 28 files: the checker
+  refuses all of them.
+- AddressSanitizer (Apple clang, plain build): 163 unit tests, key_test, incremental_test and e2e.sh
+  give no report. The tests that use protobuf were left out: Homebrew's library is not built with
+  AddressSanitizer and the two do not mix.
+- ThreadSanitizer: Apple clang, plain build. 162 unit tests pass and the same 4 fail, plus key_test,
+  incremental_test and e2e.sh. It found one race in adb (T1 below),
+  which is fixed. The 10 reports that are left are in socket_test.cpp, whose main thread reads counters
+  while the event loop runs. Left out: the protobuf tests, and `FdeventTest.smoke`, which did not finish in 100 s.
+- Not built or run: a USB device, mDNS (off in this build), Linux (`fdevent_epoll.cpp`), Windows, adbd.
+
+## Files
+
+Errors are those in the file itself. "Before" is upstream 451297c with 0.5.29, except the first five
+rows, which were counted with the compiler of the first port. `__unsafe` counts are declaration lines
+in the .cpp file.
+
+| File | Before | After | `__unsafe` functions | `__unsafe` classes |
+|---|---|---|---|---|
+| sockets.cpp | 157 | 0 | 19 | 1 |
+| transport.cpp | 469 | 0 | 89 | 5 |
+| adb.cpp | 188 | 0 | 28 | 3 |
+| client/file_sync_client.cpp | 295 | 0 | 27 | 2 |
+| pairing_connection/pairing_connection.cpp | 219 | 0 | 24 | 3 |
+| types.cpp | 37 | 0 | 0 | 0 |
+| adb_io.cpp | 29 | 0 | 0 | 0 |
+| adb_utils.cpp | 60 | 0 | 2 | 0 |
+| client/detach.cpp | 13 | 0 | 1 | 1 |
+| client/discovered_services.cpp | 31 | 0 | 1 | 1 |
+| fdevent/fdevent.cpp | 54 | 0 | 1 | 1 |
+| fdevent/fdevent_poll.cpp | 24 | 0 | 2 | 0 |
+| apacket_reader.cpp | 16 | 0 | 0 | 0 |
+| shell_service_protocol.cpp | 11 | 0 | 0 | 0 |
+| sysdeps/errno.cpp | 12 | 0 | 0 | 0 |
+| client/adbusb/adb_usb_descriptors.cpp | 12 | 0 | 1 | 0 |
+| adb_unique_fd.cpp | 0 | 0 | 0 | 0 |
+| client/blame_kill.cpp | 0 | 0 | 0 | 0 |
+| crypto/key.cpp | 4 | 0 | 0 | 0 |
+| socket_spec.cpp | 40 | 0 | 5 | 1 |
+| services.cpp | 57 | 0 | 0 | 0 |
+| adb_listeners.cpp | 45 | 0 | 7 | 1 |
+| client/transport_emulator.cpp | 56 | 0 | 3 | 1 |
+| client/adb_client.cpp | 85 | 0 | 7 | 2 |
+| client/auth.cpp | 92 | 0 | 10 | 1 |
+| client/incremental_server.cpp | 125 | 0 | 5 | 0 |
+| client/adbusb/adb_usb_connection.cpp | 13 | 0 | 0 | 0 |
+| client/transport_usb.cpp | 17 | 0 | 3 | 0 |
+| Total, 28 files | 2161 | 0 | 235 | 23 |
+
+One `__unsafe { }` block, in sockets.cpp. The headers hold another 278 `__unsafe` lines: 48 in
+sysdeps.h (POSIX wrappers), 36 in types.h, 31 in transport.h, 24 in compression_utils.h, 24 in
+fdevent.h and the rest in small numbers. The platform headers patch adds 87 lines.
+
+Most of these mark a function outside the port that takes a pointer and a length. A checked file may
+call one only if it is declared `__unsafe`, so these are promises about code nobody checked.
+
+## Files not ported
+
+| File | Errors | Why |
+|---|---|---|
+| tls_connection, pairing_auth, aes_128_gcm, adb_ca_list, rsa_2048_key, x509_generator | 13 to 121 | Each function is a few boringssl calls with pointers and lengths. All of it would be `__unsafe`. Read for bugs, none found. |
+| client/usb_libusb_device, usb_libusb, usb_libusb_hotplug, usb_osx, adbusb/macos, sysdeps_unix, sysdeps/network, env | 9 to 183 | Calls into libusb, IOKit and POSIX. No device to test with. The one place that takes a size from the device was read and fixed (U1). |
+| client/adb_wifi, pairing_client, transport_mdns, mdns_tracker, mdns_utils | 7 to 109 | Callbacks from openscreen, protobuf and boringssl. mDNS is off in this build, so a port could not be run. |
+| client/commandline, adb_install, bugreport, console, line_printer, main, incremental | 7 to 280 | The command line tool: it takes its arguments from the user and exits after one command. The parts that parse device data are in checked files or have a regression test (C1). adb_install and commandline are the largest files left. |
+| client/incremental_utils | 73 | Reads only the user's own apk. Its callers trust it. |
+| transport_fd | 81 | Only transport_benchmark uses it. |
+| adb_trace | 19 | Global log setup that runs once at the start. |
+| fdevent_epoll | - | Linux only. Changed to match fdevent.h, not compiled. |
 
 ## Bugs
 
-S1-S3 are sockets.cpp findings 1-3 and S4 its Block aside; FS1-FS4 are file_sync_client.cpp
-findings R1-R4. Every fix compiles with plain clang and depends on nothing in the port.
+Every fix is a commit of its own. "Test" is a test that fails or crashes
+on upstream and passes here.
 
-| Id | File | Bug | Upstream-ready fix |
+| Id | File | Bug | Test |
+|---|---|---|---|
+| I1 | client/incremental_server.cpp | a prefetch request from the device names a file by index with no upper bound: out of bounds read | incremental_server_regression |
+| I2 | client/incremental_utils.cpp | the search for the zip end record counts in an int16_t, which wraps: endless loop for an .apk of more than 32 KB without that record | incremental_utils_regression |
+| U1 | client/usb_libusb_device.cpp | the payload size from the device is not checked: up to 4 GB allocated, negative transfer length | by reading |
+| C1 | client/commandline.h | the message size from the device takes a sign ("-001"): uncaught exception, adb aborts | commandline_regression |
+| D1 | adb_io.cpp | same in the status length ("-001") | adb_io_regression |
+| E1 | sysdeps/errno.cpp | errno_from_wire looks the wire value up in the host map | errno_regression |
+| K1 | apacket_reader.cpp | one recursion per packet in a buffer: stack overflow | apacket_reader_regression |
+| V1 | client/transport_emulator.cpp | `adb connect vsock:cid` reads a port that was never set | by reading |
+| M1 | client/transport_emulator.cpp | the scan thread reads the port limit while the main thread sets it | by reading |
+| T1 | transport.cpp | FdConnection::Close closed the fd while the read and write threads still used its number | ThreadSanitizer on e2e.sh |
+
+Found and left alone, because a fix would change behaviour or needs a decision:
+
+- fdevent (upstream 9b245322): a `break` makes each poll dispatch one event, so a busy low fd can
+  starve the others.
+- incremental_server.cpp: on a poll timeout the pending bytes are written to the output but stay in the
+  buffer, so they are written again.
+- transport_emulator.cpp: closing a duplicate emulator connection removes the port entry of the first.
+- adb_wifi.cpp: a paired device with an empty guid matches every known host.
+- transport_fd.cpp: the payload size has no upper bound (used by the benchmark only).
+
+Bugs in the first five files. S1-S3 are sockets.cpp findings 1-3 and S4 its Block aside; FS1-FS4 are
+file_sync_client.cpp findings R1-R4. Each fix depends on nothing in the port.
+
+| Id | File | Bug | Fix |
 |---|---|---|---|
 | S1 | sockets.cpp | `vsock:` alone reads past the service string | 1a66a575 |
 | S2 | sockets.cpp | remote_socket_close logs through a freed peer | 6f0371c0 |
@@ -59,13 +160,30 @@ findings R1-R4. Every fix compiles with plain clang and depends on nothing in th
 | P7 | pairing_connection.cpp | header type compared by its first byte (big-endian) | ce686b37 |
 | P8 | client/adb_wifi.cpp | result waiter notified after it may be destroyed | 6b4631e2 |
 
-Repros next to the check scripts in `adb-wt/`: `sockets_parse_repro.sh` (S1: hardened libc++ trap
-before, pass after), `qual_match_repro.sh` (R7: ASan heap-buffer-overflow before, clean after),
+FS4 has a test, compression_regression, which fails on upstream. The repros below are in `adb-wt/`, not in
+this repo, and were not run again on 0.5.29:
+`sockets_parse_repro.sh` (S1: hardened libc++ trap before, pass after), `qual_match_repro.sh` (R7: ASan heap-buffer-overflow before, clean after),
 `adb_core_open_repro.cpp` (A1), `pairing_lifecycle_repro.cpp` via `run_pairing_repro.sh` (P1, P2,
 P4: 3 of 7 checks fail before, 0 after, clean under TSan at the tip). The rest are by reading or by
 standalone models, as each finding says.
 
-## Rule gaps and false positives that still stand
+## Compiler gaps found with 0.5.29
+
+No code that is memory-unsafe was accepted, and nothing crashed the compiler. Each of these is a false
+error or a surprise:
+
+| Id | Gap | Repro or place |
+|---|---|---|
+| 01 | A class that is complete in one file and only declared in another gives two contract hashes, so the link fails. Hit with a pimpl, and with `asocket`: adb_listeners.cpp had to include transport.h before adb_listeners.h. | safe-c-asks/01-pimpl-link-error.cpp |
+| 02 | With boringssl's `begin()` and `end()` templates (openssl/stack.h) included before types.h, Block's own begin and end are "different containers" (SCX0037). | client/auth.cpp: remove its first `#include "types.h"`. No small repro found. |
+| 03 | A C variadic function cannot be defined in a checked file, even as `__unsafe` (SCX0173). | error_exit moved to client/line_printer.cpp |
+| 04 | `unordered_map::erase`, `shared_ptr::swap` and `atomic::compare_exchange_strong` have no annotations. | worked around |
+| 05 | `__unsafe` on a field is accepted and does nothing. | - |
+
+## Rule gaps in the first five files
+
+This section and the ones after it are from the first port of those five files, on an older compiler.
+Their counts, line numbers and "not run" notes are from then.
 
 Ranked by the errors each caused in these five files at 451297c (or in the port, where noted).
 
