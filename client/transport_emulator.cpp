@@ -248,8 +248,8 @@ static void client_socket_thread(std::string_view) {
 
 void init_emulator_scanner(const std::string& addr) {
     DLOG(TRANSPORT) << "Starting emulator scanner on '" << addr << "'";
-    std::thread(client_socket_thread, addr).detach();
     adb_local_transport_max_port_env_override();
+    std::thread(client_socket_thread, addr).detach();
 }
 
 struct EmulatorConnection : public FdConnection {
