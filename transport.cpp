@@ -899,9 +899,10 @@ __unsafe bool FdConnection::DoTlsHandshake(RSA* key, std::string* auth_key) {
 }
 #endif
 
+// Leaves the fd open for the destructor: Stop() calls this before it joins the read and write threads,
+// and a closed fd number that they still use could by then belong to another connection.
 void FdConnection::Close() {
     adb_shutdown(fd_.get());
-    fd_.reset();
 }
 
 // The command word as its four ASCII bytes, for packet logs.
