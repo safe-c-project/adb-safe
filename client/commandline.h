@@ -21,6 +21,7 @@
 #include <google/protobuf/text_format.h>
 
 #include <stdlib.h>
+#include <charconv>
 #include <optional>
 
 #include "adb.h"
@@ -150,35 +151,34 @@ class ProtoBinaryToText : public DefaultStandardStreamsCallback {
         std::copy_n(b, l, std::back_inserter(buffer_));
 
         // Do we have at least the header?
-        if (buffer_.size() < kHeader_size) {
-            return true;
-        }
+        while (buffer_.size() >= kHeader_size) {
+            // We have a header. Convert <hex4> to size_t and check if we have received all
+            // the payload.
+            size_t expected_size = 0;
+            const char* header_end = buffer_.data() + kHeader_size;
+            auto [end, error] = std::from_chars(buffer_.data(), header_end, expected_size, 16);
+            if (error != std::errc() || end != header_end) {
+                fprintf(stderr, "adb: malformed message size\n");
+                buffer_.clear();
+                return false;
+            }
 
-        // We have a header. Convert <hex4> to size_t and check if we have received all
-        // the payload.
-        const std::string expected_size_hex = std::string(buffer_.data(), kHeader_size);
-        const size_t expected_size = strtoull(expected_size_hex.c_str(), nullptr, 16);
+            // Do we have the header + all expected payload?
+            if (buffer_.size() < expected_size + kHeader_size) {
+                return true;
+            }
 
-        // Do we have the header + all expected payload?
-        if (buffer_.size() < expected_size + kHeader_size) {
-            return true;
-        }
+            // Convert binary to text proto.
+            T binary_proto;
+            binary_proto.ParseFromString(std::string(buffer_.data() + kHeader_size, expected_size));
+            std::string string_proto;
+            google::protobuf::TextFormat::PrintToString(binary_proto, &string_proto);
 
-        // Convert binary to text proto.
-        T binary_proto;
-        binary_proto.ParseFromString(std::string(buffer_.data() + kHeader_size, expected_size));
-        std::string string_proto;
-        google::protobuf::TextFormat::PrintToString(binary_proto, &string_proto);
+            // Drop bytes that we just consumed.
+            buffer_.erase(buffer_.begin(), buffer_.begin() + kHeader_size + expected_size);
 
-        // Drop bytes that we just consumed.
-        buffer_.erase(buffer_.begin(), buffer_.begin() + kHeader_size + expected_size);
-
-        SendToOut(message.data(), message.length());
-        SendToOut(string_proto.data(), string_proto.length());
-
-        // Recurse if there is still data in our buffer (there may be more messages).
-        if (!buffer_.empty()) {
-            OnStdoutReceived("", 0);
+            SendToOut(message.data(), message.length());
+            SendToOut(string_proto.data(), string_proto.length());
         }
 
         return true;
@@ -186,6 +186,7 @@ class ProtoBinaryToText : public DefaultStandardStreamsCallback {
 
   private:
     DISALLOW_COPY_AND_ASSIGN(ProtoBinaryToText);
+
     // We buffer bytes here until we get all the header and payload bytes
     std::vector<char> buffer_;
     std::string message;
