@@ -11,7 +11,22 @@
  };
 --- a/checked/android-base/file.h
 +++ b/checked/android-base/file.h
-@@ -47,8 +47,8 @@
+@@ -16,6 +16,14 @@
+ 
+ #pragma once
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
++
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ 
+@@ -47,8 +55,8 @@
    // Don't remove the temporary file in the destructor.
    void DoNotRemove() { remove_file_ = false; }
  
@@ -22,7 +37,7 @@
  
   private:
    void init(const std::string& tmp_dir);
-@@ -65,7 +65,7 @@
+@@ -65,7 +73,7 @@
    // Don't remove the temporary dir in the destructor.
    void DoNotRemove() { remove_dir_and_contents_ = false; }
  
@@ -31,9 +46,78 @@
  
   private:
    bool init(const std::string& tmp_dir);
+@@ -78,21 +86,21 @@
+ namespace android {
+ namespace base {
+ 
+-bool ReadFdToString(borrowed_fd fd, std::string* content);
+-bool ReadFileToString(const std::string& path, std::string* content,
++ADB_UNSAFE bool ReadFdToString(borrowed_fd fd, std::string* content);
++ADB_UNSAFE bool ReadFileToString(const std::string& path, std::string* content,
+                       bool follow_symlinks = false);
+ 
+-bool WriteStringToFile(const std::string& content, const std::string& path,
++ADB_UNSAFE bool WriteStringToFile(const std::string& content, const std::string& path,
+                        bool follow_symlinks = false);
+-bool WriteStringToFd(std::string_view content, borrowed_fd fd);
++ADB_UNSAFE bool WriteStringToFd(std::string_view content, borrowed_fd fd);
+ 
+ #if !defined(_WIN32)
+-bool WriteStringToFile(const std::string& content, const std::string& path,
++ADB_UNSAFE bool WriteStringToFile(const std::string& content, const std::string& path,
+                        mode_t mode, uid_t owner, gid_t group,
+                        bool follow_symlinks = false);
+ #endif
+ 
+-bool ReadFully(borrowed_fd fd, void* data, size_t byte_count);
++ADB_UNSAFE bool ReadFully(borrowed_fd fd, void* data, size_t byte_count);
+ 
+ // Reads `byte_count` bytes from the file descriptor at the specified offset.
+ // Returns false if there was an IO error or EOF was reached before reading `byte_count` bytes.
+@@ -104,7 +112,7 @@
+ // behavior.
+ bool ReadFullyAtOffset(borrowed_fd fd, void* data, size_t byte_count, off64_t offset);
+ 
+-bool WriteFully(borrowed_fd fd, const void* data, size_t byte_count);
++ADB_UNSAFE bool WriteFully(borrowed_fd fd, const void* data, size_t byte_count);
+ bool WriteFullyAtOffset(borrowed_fd fd, const void* data, size_t byte_count, off64_t offset);
+ 
+ bool RemoveFileIfExists(const std::string& path, std::string* err = nullptr);
+@@ -114,13 +122,13 @@
+ bool Readlink(const std::string& path, std::string* result);
+ #endif
+ 
+-std::string GetExecutablePath();
++ADB_UNSAFE std::string GetExecutablePath();
+ std::string GetExecutableDirectory();
+ 
+ // Like the regular basename and dirname, but thread-safe on all
+ // platforms and capable of correctly handling exotic Windows paths.
+-std::string Basename(std::string_view path);
+-std::string Dirname(std::string_view path);
++ADB_UNSAFE std::string Basename(std::string_view path);
++ADB_UNSAFE std::string Dirname(std::string_view path);
+ 
+ }  // namespace base
+ }  // namespace android
 --- a/checked/android-base/logging.h
 +++ b/checked/android-base/logging.h
-@@ -148,7 +148,7 @@
+@@ -16,6 +16,14 @@
+ 
+ #pragma once
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
++
+ //
+ // Google-style C++ logging.
+ //
+@@ -148,7 +156,7 @@
                    unsigned int line, const char* message);
  
   private:
@@ -42,7 +126,16 @@
  };
  
  // Configure logging based on ANDROID_LOG_TAGS environment variable.
-@@ -374,7 +374,7 @@
+@@ -164,7 +172,7 @@
+ #else
+ #define INIT_LOGGING_DEFAULT_LOGGER StderrLogger
+ #endif
+-void InitLogging(char* argv[],
++ADB_UNSAFE void InitLogging(char* argv[],
+                  LogFunction&& logger = INIT_LOGGING_DEFAULT_LOGGER,
+                  AbortFunction&& aborter = DefaultAborter);
+ #undef INIT_LOGGING_DEFAULT_LOGGER
+@@ -374,7 +382,7 @@
    template <typename U> explicit constexpr Storage(U&& u) : v(std::forward<U>(u)) {}
    explicit Storage(const Storage& t) = delete;
    explicit Storage(Storage&& t) = delete;
@@ -51,7 +144,45 @@
  };
  
  // Partial specialization for smart pointers to avoid copying.
-@@ -483,7 +483,7 @@
+@@ -447,15 +455,15 @@
+ class LogMessage {
+  public:
+   // LogId has been deprecated, but this constructor must exist for prebuilts.
+-  LogMessage(const char* file, unsigned int line, LogId, LogSeverity severity, const char* tag,
+-             int error);
+-  LogMessage(const char* file, unsigned int line, LogSeverity severity, const char* tag, int error);
++  ADB_UNSAFE LogMessage(const char* file, unsigned int line, LogId, LogSeverity severity, const char* tag,
++             int error);
++  ADB_UNSAFE LogMessage(const char* file, unsigned int line, LogSeverity severity, const char* tag, int error);
+ 
+-  ~LogMessage();
++  ADB_UNSAFE ~LogMessage();
+ 
+   // Returns the stream associated with the message, the LogMessage performs
+   // output when it goes out of scope.
+-  std::ostream& stream();
++  ADB_UNSAFE std::ostream& stream() [[clang::lifetimebound]];
+ 
+   // The routine that performs the actual logging.
+   static void LogLine(const char* file, unsigned int line, LogSeverity severity, const char* tag,
+@@ -468,13 +476,13 @@
+ };
+ 
+ // Get the minimum severity level for logging.
+-LogSeverity GetMinimumLogSeverity();
++ADB_UNSAFE LogSeverity GetMinimumLogSeverity();
+ 
+ // Set the minimum severity level for logging, returning the old severity.
+-LogSeverity SetMinimumLogSeverity(LogSeverity new_severity);
++ADB_UNSAFE LogSeverity SetMinimumLogSeverity(LogSeverity new_severity);
+ 
+ // Return whether or not a log message with the associated tag should be logged.
+-bool ShouldLog(LogSeverity severity, const char* tag);
++ADB_UNSAFE bool ShouldLog(LogSeverity severity, const char* tag);
+ 
+ // Allows to temporarily change the minimum severity level for logging.
+ class ScopedLogSeverity {
+@@ -483,7 +491,7 @@
    ~ScopedLogSeverity();
  
   private:
@@ -60,7 +191,7 @@
  };
  
  }  // namespace base
-@@ -499,7 +499,7 @@
+@@ -499,7 +507,7 @@
  // Note: to print the pointer, use "<< static_cast<const void*>(string_pointer)" instead.
  // Note: a not-recommended alternative is to let Clang ignore the warning by adding
  //       -Wno-user-defined-warnings to CPPFLAGS.
@@ -137,6 +268,156 @@
                                      T min = std::numeric_limits<T>::min(),
                                      T max = std::numeric_limits<T>::max()) {
    return ParseInt(s.c_str(), out, min, max);
+--- a/checked/android-base/parsenetaddress.h
++++ b/checked/android-base/parsenetaddress.h
+@@ -16,6 +16,14 @@
+ 
+ #pragma once
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
++
+ #include <string>
+ 
+ namespace android {
+@@ -28,7 +36,7 @@
+ // "[host]:port" as appropriate.
+ //
+ // On failure, returns false and fills |error|.
+-bool ParseNetAddress(const std::string& address, std::string* host, int* port,
++ADB_UNSAFE bool ParseNetAddress(const std::string& address, std::string* host, int* port,
+                      std::string* canonical_address, std::string* error);
+ 
+ }  // namespace base
+--- a/checked/android-base/stringprintf.h
++++ b/checked/android-base/stringprintf.h
+@@ -16,6 +16,14 @@
+ 
+ #pragma once
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
++
+ #include <stdarg.h>
+ #include <string>
+ 
+@@ -26,10 +34,10 @@
+ // use the same attribute for compile-time format string checking.
+ 
+ // Returns a string corresponding to printf-like formatting of the arguments.
+-std::string StringPrintf(const char* fmt, ...) __attribute__((__format__(__printf__, 1, 2)));
++ADB_UNSAFE std::string StringPrintf(const char* fmt, ...) __attribute__((__format__(__printf__, 1, 2)));
+ 
+ // Appends a printf-like formatting of the arguments to 'dst'.
+-void StringAppendF(std::string* dst, const char* fmt, ...)
++ADB_UNSAFE void StringAppendF(std::string* dst, const char* fmt, ...)
+     __attribute__((__format__(__printf__, 2, 3)));
+ 
+ // Appends a printf-like formatting of the arguments to 'dst'.
+--- a/checked/android-base/strings.h
++++ b/checked/android-base/strings.h
+@@ -16,6 +16,14 @@
+ 
+ #pragma once
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
++
+ #include <ctype.h>
+ 
+ #include <array>
+@@ -106,7 +114,7 @@
+ // The string is split at each occurrence of a character in delimiters.
+ //
+ // The empty string is not a valid delimiter list.
+-std::vector<std::string> Split(const std::string& s,
++ADB_UNSAFE std::vector<std::string> Split(const std::string& s,
+                                const std::string& delimiters);
+ 
+ // Splits a string into a vector of string tokens.
+@@ -121,7 +129,7 @@
+ //   Join(Tokenize("  foo  bar", " "), " ") => "foo bar"
+ //
+ // The empty string is not a valid delimiter list.
+-std::vector<std::string> Tokenize(const std::string& s, const std::string& delimiters);
++ADB_UNSAFE std::vector<std::string> Tokenize(const std::string& s, const std::string& delimiters);
+ 
+ namespace internal {
+ template <typename>
+@@ -129,7 +137,7 @@
+ }
+ 
+ template <typename T>
+-[[nodiscard]] std::string Trim(T&& t) {
++[[nodiscard]] ADB_UNSAFE std::string Trim(T&& t) {
+   std::string_view sv;
+   std::string s;
+   if constexpr (std::is_convertible_v<T, std::string_view>) {
+@@ -168,7 +176,7 @@
+ 
+ // Joins a container of things into a single string, using the given separator.
+ template <typename ContainerT, typename SeparatorT>
+-std::string Join(ContainerT&& things, SeparatorT separator) {
++ADB_UNSAFE std::string Join(ContainerT&& things, SeparatorT separator) {
+   using ElementType = typename std::remove_reference_t<ContainerT>::value_type;
+ 
+   if (things.empty()) {
+@@ -242,13 +250,13 @@
+ extern template std::string Join(const std::unordered_set<std::string>&, const char*);
+ 
+ // Tests whether 's' starts with 'prefix'.
+-bool StartsWith(std::string_view s, std::string_view prefix);
+-bool StartsWith(std::string_view s, char prefix);
++ADB_UNSAFE bool StartsWith(std::string_view s, std::string_view prefix);
++ADB_UNSAFE bool StartsWith(std::string_view s, char prefix);
+ bool StartsWithIgnoreCase(std::string_view s, std::string_view prefix);
+ 
+ // Tests whether 's' ends with 'suffix'.
+-bool EndsWith(std::string_view s, std::string_view suffix);
+-bool EndsWith(std::string_view s, char suffix);
++ADB_UNSAFE bool EndsWith(std::string_view s, std::string_view suffix);
++ADB_UNSAFE bool EndsWith(std::string_view s, char suffix);
+ bool EndsWithIgnoreCase(std::string_view s, std::string_view suffix);
+ 
+ // Tests whether 'lhs' equals 'rhs', ignoring case.
+--- a/checked/android-base/threads.h
++++ b/checked/android-base/threads.h
+@@ -16,11 +16,19 @@
+ 
+ #pragma once
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
++
+ #include <stdint.h>
+ 
+ namespace android {
+ namespace base {
+-uint64_t GetThreadId();
++ADB_UNSAFE uint64_t GetThreadId();
+ }
+ }  // namespace android
+ 
 --- a/checked/cutils/sockets.h
 +++ b/checked/cutils/sockets.h
 @@ -125,9 +125,9 @@
