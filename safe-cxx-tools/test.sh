@@ -8,7 +8,7 @@ mkdir "$HOME/.android"
 rc=0
 for t in adb_test key_test; do
   # A test that hangs or crashes must not look like a pass: perl's alarm keeps the exit status.
-  (cd "$B" && perl -e 'alarm 240; exec @ARGV' ./$t "$@") > "$B/$t.log" 2>&1
+  (cd "$B" && perl -e 'alarm 240; exec @ARGV or exit 127' ./$t "$@") > "$B/$t.log" 2>&1
   r=$?
   [ $r = 0 ] || rc=1
   echo "$t exit=$r"

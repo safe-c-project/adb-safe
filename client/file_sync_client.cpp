@@ -59,10 +59,6 @@
 #include <android-base/strings.h>
 #include <android-base/stringprintf.h>
 
-#ifndef __SAFE_CXX__
-#define __unsafe
-#endif
-
 using namespace std::literals;
 
 #if defined(_WIN32)
@@ -900,7 +896,7 @@ class SyncConnection {
 
         bool sending = true;
         while (sending) {
-            int r = encoder.ReadInput(lfd);
+            int r = encoder.ReadInput(lfd.get());
             if (r < 0) {
                 Error("reading '%s' locally failed: %s", lpath.c_str(), errno_str(errno).c_str());
                 return false;
@@ -922,9 +918,7 @@ class SyncConnection {
                 std::span<const char> out = encoder.output();
                 if (!out.empty()) {
                     sync_wire::set_u32(sbuf, 4, out.size());
-                    for (size_t i = 0; i < out.size(); ++i) {
-                        sbuf[sizeof(SyncRequest) + i] = out[i];
-                    }
+                    copy_bytes(std::span<char>(sbuf).subspan(sizeof(SyncRequest)), out);
                     WriteOrDie(lpath, rpath,
                                std::span<const char>(sbuf).first(sizeof(SyncRequest) + out.size()));
                 }
@@ -1402,7 +1396,7 @@ static bool sync_recv_v2(SyncConnection& sc, const std::string& rpath, const std
                 return false;
             }
 
-            if (!decoder.ReadInput(sc.fd, msg.size)) {
+            if (!decoder.ReadInput(sc.fd.get(), msg.size)) {
                 adb_unlink(lpath.c_str());
                 return false;
             }

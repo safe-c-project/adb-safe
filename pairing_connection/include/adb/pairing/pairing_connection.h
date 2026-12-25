@@ -19,6 +19,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// A C API, so these cannot come from safe_cxx.h.
+#ifdef __cplusplus
+#define ADB_PAIRING_INIT = {}
+#else
+#define ADB_PAIRING_INIT
+#endif
+#ifdef __SAFE_CXX__
+// The context copies its arguments. The checker cannot see that through a C pointer, and has the
+// caller keep them alive.
+#define ADB_PAIRING_BORROWS [[clang::lifetimebound]]
+#else
+#define ADB_PAIRING_BORROWS
+#endif
+
 #if !defined(__INTRODUCED_IN)
 #define __INTRODUCED_IN(__api_level) /* nothing */
 #endif
@@ -40,8 +54,8 @@ extern "C" {
 
 const uint32_t kMaxPeerInfoSize = 8192;
 struct PeerInfo {
-    uint8_t type;
-    uint8_t data[kMaxPeerInfoSize - 1];
+    uint8_t type ADB_PAIRING_INIT;
+    uint8_t data[kMaxPeerInfoSize - 1] ADB_PAIRING_INIT;
 } __attribute__((packed));
 typedef struct PeerInfo PeerInfo;
 static_assert(sizeof(PeerInfo) == kMaxPeerInfoSize, "PeerInfo has weird size");
@@ -94,10 +108,13 @@ bool pairing_connection_start(PairingConnectionCtx* ctx, int fd, pairing_result_
 // @param priv_size the size of priv_key_pem. Will abort if 0.
 // @return a new PairingConnectionCtx client instance. The caller is responsible
 //         for destroying the context via #pairing_connection_destroy.
-PairingConnectionCtx* pairing_connection_client_new(const uint8_t* pswd, size_t pswd_len,
-                                                    const PeerInfo* peer_info,
-                                                    const uint8_t* x509_cert_pem, size_t x509_size,
-                                                    const uint8_t* priv_key_pem, size_t priv_size)
+PairingConnectionCtx* pairing_connection_client_new(const uint8_t* pswd ADB_PAIRING_BORROWS,
+                                                    size_t pswd_len,
+                                                    const PeerInfo* peer_info ADB_PAIRING_BORROWS,
+                                                    const uint8_t* x509_cert_pem ADB_PAIRING_BORROWS,
+                                                    size_t x509_size,
+                                                    const uint8_t* priv_key_pem ADB_PAIRING_BORROWS,
+                                                    size_t priv_size)
         __INTRODUCED_IN(30);
 
 // Creates a new PairingConnectionCtx instance as the server.
@@ -113,10 +130,13 @@ PairingConnectionCtx* pairing_connection_client_new(const uint8_t* pswd, size_t 
 // @param priv_size the size of priv_key_pem. Will abort if 0.
 // @return a new PairingConnectionCtx server instance. The caller is responsible
 //         for destroying the context via #pairing_connection_destroy.
-PairingConnectionCtx* pairing_connection_server_new(const uint8_t* pswd, size_t pswd_len,
-                                                    const PeerInfo* peer_info,
-                                                    const uint8_t* x509_cert_pem, size_t x509_size,
-                                                    const uint8_t* priv_key_pem, size_t priv_size)
+PairingConnectionCtx* pairing_connection_server_new(const uint8_t* pswd ADB_PAIRING_BORROWS,
+                                                    size_t pswd_len,
+                                                    const PeerInfo* peer_info ADB_PAIRING_BORROWS,
+                                                    const uint8_t* x509_cert_pem ADB_PAIRING_BORROWS,
+                                                    size_t x509_size,
+                                                    const uint8_t* priv_key_pem ADB_PAIRING_BORROWS,
+                                                    size_t priv_size)
         __INTRODUCED_IN(30);
 
 // Destroys the PairingConnectionCtx instance.

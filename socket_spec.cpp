@@ -63,6 +63,10 @@ using android::base::StringPrintf;
 
 bool gListenAll = false;
 
+bool listen_all() {
+    return gListenAll;
+}
+
 struct LocalSocketType {
     int socket_namespace;
     bool available;
@@ -377,7 +381,7 @@ int socket_spec_listen(std::string_view spec, std::string* error, int* resolved_
 
         int result;
 #if ADB_HOST
-        if (hostname.empty() && gListenAll) {
+        if (hostname.empty() && listen_all()) {
 #else
         if (hostname.empty()) {
 #endif

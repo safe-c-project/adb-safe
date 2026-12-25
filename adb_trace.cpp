@@ -39,6 +39,10 @@ static android::base::LogdLogger gLogdLogger;
 const char* adb_device_banner = "host";
 #endif
 
+std::string get_device_banner() {
+    return adb_device_banner;
+}
+
 void AdbLogger(android::base::LogId id, android::base::LogSeverity severity,
                const char* tag, const char* file, unsigned int line,
                const char* message) {

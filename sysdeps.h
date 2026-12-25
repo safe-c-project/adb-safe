@@ -736,15 +736,15 @@ __unsafe inline ssize_t adb_recvmsg(borrowed_fd fd, adb_msghdr* msg, int flags) 
 
 using adb_cmsghdr = cmsghdr;
 
-__unsafe inline adb_cmsghdr* adb_CMSG_FIRSTHDR(adb_msghdr* msgh) {
+__unsafe inline adb_cmsghdr* adb_CMSG_FIRSTHDR(adb_msghdr* msgh ADB_LIFETIMEBOUND) {
     return CMSG_FIRSTHDR(msgh);
 }
 
-__unsafe inline adb_cmsghdr* adb_CMSG_NXTHDR(adb_msghdr* msgh, adb_cmsghdr* cmsg) {
+__unsafe inline adb_cmsghdr* adb_CMSG_NXTHDR(adb_msghdr* msgh ADB_LIFETIMEBOUND, adb_cmsghdr* cmsg) {
     return CMSG_NXTHDR(msgh, cmsg);
 }
 
-__unsafe inline unsigned char* adb_CMSG_DATA(adb_cmsghdr* cmsg) {
+__unsafe inline unsigned char* adb_CMSG_DATA(adb_cmsghdr* cmsg ADB_LIFETIMEBOUND) {
     return CMSG_DATA(cmsg);
 }
 

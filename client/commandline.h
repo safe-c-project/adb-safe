@@ -52,7 +52,8 @@ class StandardStreamsCallbackInterface {
     virtual int Done(int status) = 0;
 
   protected:
-    static bool SendTo(std::string* string, FILE* stream, const char* buffer, size_t length,
+    // Trusted: |buffer| holds |length| bytes, |string| may be null, and |stream| is open.
+    __unsafe static bool SendTo(std::string* string, FILE* stream, const char* buffer, size_t length,
                        bool returnErrors) {
         if (string != nullptr) {
             string->append(buffer, length);
@@ -74,10 +75,10 @@ class DefaultStandardStreamsCallback : public StandardStreamsCallbackInterface {
   public:
     // If |stdout_str| is non-null, OnStdoutReceived will append to it.
     // If |stderr_str| is non-null, OnStderrReceived will append to it.
-    DefaultStandardStreamsCallback(std::string* stdout_str, std::string* stderr_str)
+    __unsafe DefaultStandardStreamsCallback(std::string* stdout_str, std::string* stderr_str)
         : stdout_str_(stdout_str), stderr_str_(stderr_str), returnErrors_(false) {
     }
-    DefaultStandardStreamsCallback(std::string* stdout_str, std::string* stderr_str,
+    __unsafe DefaultStandardStreamsCallback(std::string* stdout_str, std::string* stderr_str,
                                    bool returnErrors)
         : stdout_str_(stdout_str), stderr_str_(stderr_str), returnErrors_(returnErrors) {
     }
@@ -93,13 +94,13 @@ class DefaultStandardStreamsCallback : public StandardStreamsCallbackInterface {
     }
 
     // Send to local standard input stream (or stdout_str if one was provided).
-    bool SendToOut(const char* buffer, size_t length) {
-        return SendTo(stdout_str_, stdout, buffer, length, returnErrors_);
+    __unsafe bool SendToOut(const char* buffer, size_t length) {
+        return SendTo(stdout_str_.get(), stdout, buffer, length, returnErrors_);
     }
 
     // Send to local standard error stream (or stderr_str if one was provided).
-    bool SendToErr(const char* buffer, size_t length) {
-        return SendTo(stderr_str_, stderr, buffer, length, returnErrors_);
+    __unsafe bool SendToErr(const char* buffer, size_t length) {
+        return SendTo(stderr_str_.get(), stderr, buffer, length, returnErrors_);
     }
 
     int Done(int status) {
@@ -111,9 +112,10 @@ class DefaultStandardStreamsCallback : public StandardStreamsCallbackInterface {
     }
 
   private:
-    std::string* stdout_str_;
-    std::string* stderr_str_;
-    bool returnErrors_;
+    // The caller's strings, which must outlive this.
+    UncheckedPtr<std::string> stdout_str_;
+    UncheckedPtr<std::string> stderr_str_;
+    bool returnErrors_ = false;
 
     DISALLOW_COPY_AND_ASSIGN(DefaultStandardStreamsCallback);
 };
@@ -127,7 +129,9 @@ class SilentStandardStreamsCallbackInterface : public StandardStreamsCallbackInt
 };
 
 // Singleton.
+#ifndef __SAFE_CXX__
 extern DefaultStandardStreamsCallback DEFAULT_STANDARD_STREAMS_CALLBACK;
+#endif
 
 // Prints out human-readable form of the protobuf message received in binary format.
 // Expected input is a stream of (<hex4>, [binary protobuf]).
@@ -195,17 +199,20 @@ bool copy_to_file(int inFd, int outFd);
 // Connects to the device "shell" service with |command| and prints the
 // resulting output.
 // if |callback| is non-null, stdout/stderr output will be handled by it.
-int send_shell_command(
-        const std::string& command, bool disable_shell_protocol = false,
-        StandardStreamsCallbackInterface* callback = &DEFAULT_STANDARD_STREAMS_CALLBACK);
+int send_shell_command(const std::string& command, bool disable_shell_protocol,
+                       StandardStreamsCallbackInterface* callback);
+// The same, printed to stdout and stderr.
+int send_shell_command(const std::string& command, bool disable_shell_protocol = false);
 
 // Reads from |fd| and prints received data. If |use_shell_protocol| is true
 // this expects that incoming data will use the shell protocol, in which case
 // stdout/stderr are routed independently and the remote exit code will be
 // returned.
 // if |callback| is non-null, stdout/stderr output will be handled by it.
-int read_and_dump(borrowed_fd fd, bool use_shell_protocol = false,
-                  StandardStreamsCallbackInterface* callback = &DEFAULT_STANDARD_STREAMS_CALLBACK);
+int read_and_dump(borrowed_fd fd, bool use_shell_protocol,
+                  StandardStreamsCallbackInterface* callback);
+// The same, printed to stdout and stderr.
+int read_and_dump(borrowed_fd fd, bool use_shell_protocol = false);
 
 // Connects to the device "abb" service with |command| and returns the fd.
 template <typename ContainerT>

@@ -29,6 +29,7 @@
 #include "adb_protocol.h"
 #include "adb_trace.h"
 #include "fdevent/fdevent.h"
+#include "safe_cxx.h"
 #include "socket.h"
 #include "types.h"
 
@@ -65,8 +66,8 @@ uint32_t calculate_apacket_checksum(const apacket* packet);
 ** transport (e.g. remote sockets, listeners, etc...)
 */
 struct adisconnect {
-    void (*func)(void* opaque, atransport* t);
-    void* opaque;
+    void (*func)(void* opaque, atransport* t) = nullptr;
+    UncheckedPtr<void> opaque;
 };
 
 // A transport object models the connection to a remote device or emulator there
@@ -179,7 +180,11 @@ void put_apacket(apacket* p);
 #define ADB_DBC_CLASS 0xDC
 #define ADB_DBC_SUBCLASS 0x2
 
+#ifndef __SAFE_CXX__
 extern const char* adb_device_banner;
+#endif
+// adb_device_banner, copied: adbd sets it once, before it starts any thread.
+__unsafe std::string get_device_banner();
 
 #define CHUNK_SIZE (64 * 1024)
 

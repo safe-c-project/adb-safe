@@ -70,22 +70,6 @@ using namespace std::string_literals;
 using android::base::ScopedLockAssertion;
 using TlsError = TlsConnection::TlsError;
 
-#ifndef __SAFE_CXX__
-#define __unsafe
-#endif
-
-// adb_trace.h's DLOG indexes the C array adb_trace_severity. Read it through one unchecked
-// accessor so the log statements in this file stay checked.
-__unsafe static bool transport_trace_on(AdbTrace tag) {
-    return ADB_TRACE_IS_ON(tag, android::base::DEBUG);
-}
-#undef DLOG
-#define DLOG(TAG)                         \
-    if (LIKELY(!transport_trace_on(TAG))) \
-        ;                                 \
-    else                                  \
-        LOG(DEBUG)
-
 // CHECK_LOOPER_THREAD() reads fdevent_context::looper_thread_id_, which the checker refuses
 // even inside __unsafe (PORT.md, sockets.cpp finding 6). A pointer to member is not a member
 // expression, so the read goes through one here and the assertions stay.
@@ -113,46 +97,53 @@ static void transport_destroy(atransport* transport);
 // shared_ptr unless the class is a monitor, which a class with subclasses cannot be, and it treats
 // the shared_ptr as a borrow because Connection keeps a raw atransport*. These forwarders are
 // where that trust is stated.
-struct __unsafe ConnectionOf{
-        __unsafe static void set_transport_to_self(atransport * t){t->connection()->SetTransport(t);
-}
-__unsafe static void clear_transport(atransport* t) {
-    t->connection()->SetTransport(nullptr);
-}
-__unsafe static bool start(atransport* t) {
-    return t->connection()->Start();
-}
-__unsafe static void stop(atransport* t) {
-    t->connection()->Stop();
-}
-__unsafe static void reset(atransport* t) {
-    t->connection()->Reset();
-}
-__unsafe static bool write(atransport* t, std::unique_ptr<apacket> p) {
-    return t->connection()->Write(std::move(p));
-}
-__unsafe static bool supports_detach(atransport* t) {
-    return t->connection()->SupportsDetach();
-}
-__unsafe static bool attach(atransport* t, std::string* error) {
-    return t->connection()->Attach(error);
-}
-__unsafe static bool detach(atransport* t, std::string* error) {
-    return t->connection()->Detach(error);
-}
-__unsafe static uint64_t negotiated_speed(const atransport* t) {
-    return const_cast<atransport*>(t)->connection()->NegotiatedSpeedMbps();
-}
-__unsafe static uint64_t max_speed(const atransport* t) {
-    return const_cast<atransport*>(t)->connection()->MaxSpeedMbps();
-}
+struct __unsafe ConnectionOf {
+    // Upstream dereferenced a transport with no connection; this stops with a message instead.
+    __unsafe static std::shared_ptr<Connection> of(const atransport* t) {
+        std::shared_ptr<Connection> connection = const_cast<atransport*>(t)->connection();
+        if (!connection) LOG(FATAL) << t->serial_name() << " has no connection";
+        return connection;
+    }
+
+    __unsafe static void set_transport_to_self(atransport* t) {
+        of(t)->SetTransport(t);
+    }
+    __unsafe static void clear_transport(atransport* t) {
+        of(t)->SetTransport(nullptr);
+    }
+    __unsafe static bool start(atransport* t) {
+        return of(t)->Start();
+    }
+    __unsafe static void stop(atransport* t) {
+        of(t)->Stop();
+    }
+    __unsafe static void reset(atransport* t) {
+        of(t)->Reset();
+    }
+    __unsafe static bool write(atransport* t, std::unique_ptr<apacket> p) {
+        return of(t)->Write(std::move(p));
+    }
+    __unsafe static bool supports_detach(atransport* t) {
+        return of(t)->SupportsDetach();
+    }
+    __unsafe static bool attach(atransport* t, std::string* error) {
+        return of(t)->Attach(error);
+    }
+    __unsafe static bool detach(atransport* t, std::string* error) {
+        return of(t)->Detach(error);
+    }
+    __unsafe static uint64_t negotiated_speed(const atransport* t) {
+        return of(t)->NegotiatedSpeedMbps();
+    }
+    __unsafe static uint64_t max_speed(const atransport* t) {
+        return of(t)->MaxSpeedMbps();
+    }
 #if ADB_HOST
-__unsafe static bool should_start_detached(atransport* t) {
-    return attached_devices.ShouldStartDetached(*t->connection());
-}
+    __unsafe static bool should_start_detached(atransport* t) {
+        return ::should_start_detached(*of(t));
+    }
 #endif
-}
-;
+};
 
 // atransports are owned by these lists in all but name: they are created by `new` when a device
 // shows up and freed by fdevent_unregister_transport on the main thread. Checked code has no
@@ -321,32 +312,11 @@ class __unsafe TransportRegistry {
     }
 };
 
-const char* const kFeatureShell2 = "shell_v2";
-const char* const kFeatureCmd = "cmd";
-const char* const kFeatureStat2 = "stat_v2";
-const char* const kFeatureLs2 = "ls_v2";
-const char* const kFeatureLibusb = "libusb";
-const char* const kFeaturePushSync = "push_sync";
-const char* const kFeatureApex = "apex";
-const char* const kFeatureFixedPushMkdir = "fixed_push_mkdir";
-const char* const kFeatureAbb = "abb";
-const char* const kFeatureFixedPushSymlinkTimestamp = "fixed_push_symlink_timestamp";
-const char* const kFeatureAbbExec = "abb_exec";
-const char* const kFeatureRemountShell = "remount_shell";
-const char* const kFeatureTrackApp = "track_app";
-const char* const kFeatureSendRecv2 = "sendrecv_v2";
-const char* const kFeatureSendRecv2Brotli = "sendrecv_v2_brotli";
-const char* const kFeatureSendRecv2LZ4 = "sendrecv_v2_lz4";
-const char* const kFeatureSendRecv2Zstd = "sendrecv_v2_zstd";
-const char* const kFeatureSendRecv2DryRunSend = "sendrecv_v2_dry_run_send";
-const char* const kFeatureDelayedAck = "delayed_ack";
 
 const char* const kFeatureDeviceTrackerProtoFormat = "devicetracker_proto_format";
-const char* const kFeatureDevRaw = "devraw";
 const char* const kFeatureAppInfo = "app_info";  // Add information to track-app (package name, ...)
 const char* const kFeatureServerStatus = "server_status";  // Ability to output server status
 const char* const kFeatureTrackMdns = "track_mdns";        // Track and stream mdns services.
-const char* const kFeatureAutoSetupAdbOverWifi = "auto_setup_adb_over_wifi";
 
 namespace {
 
@@ -552,6 +522,11 @@ __unsafe ReconnectHandler& ReconnectHandler::Get() {
     return h;
 }
 
+// Trusted: the handler keeps |t| until it reconnects or gives up, and destroys it only then.
+__unsafe static void track_reconnect(atransport* t) {
+    ReconnectHandler::Get().TrackTransport(t);
+}
+
 #endif
 
 }  // namespace
@@ -569,26 +544,36 @@ void Connection::Reset() {
 
 // Trusted: reads the owner back pointer, the raw storage of an owner class.
 __unsafe std::string Connection::Serial() const {
-    return transport_ ? transport_->serial_name() : "<unknown>";
+    return transport_.get() ? transport_->serial_name() : "<unknown>";
 }
 
+
 BlockingConnectionAdapter::BlockingConnectionAdapter(std::unique_ptr<BlockingConnection> connection)
-    : underlying_(std::move(connection)) {}
+    : state_(new State(std::move(connection))) {}
+
+uint64_t BlockingConnectionAdapter::NegotiatedSpeedMbps() {
+    return state_->underlying_->NegotiatedSpeedMbps();
+}
+uint64_t BlockingConnectionAdapter::MaxSpeedMbps() {
+    return state_->underlying_->MaxSpeedMbps();
+}
+
 
 __unsafe BlockingConnectionAdapter::~BlockingConnectionAdapter() {
     DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): destructing";
     Stop();
+    delete state_;
 }
 
 __unsafe bool BlockingConnectionAdapter::Start() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (started_) {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    if (state_->started_) {
         LOG(FATAL) << "BlockingConnectionAdapter(" << Serial() << "): started multiple times";
     }
 
     StartReadThread();
 
-    write_thread_ = std::thread([this]() {
+    state_->write_thread_ = std::thread([this]() {
         DLOG(ADB) << Serial() << ": write thread spawning";
         while (true) {
             std::unique_ptr<apacket> packet = NextWrite();
@@ -596,37 +581,37 @@ __unsafe bool BlockingConnectionAdapter::Start() {
                 return;
             }
 
-            if (!this->underlying_->Write(packet.get())) {
+            if (!state_->underlying_->Write(packet.get())) {
                 break;
             }
         }
-        std::call_once(this->error_flag_, [this]() { transport_->HandleError("write failed"); });
+        std::call_once(state_->error_flag_, [this]() { transport_->HandleError("write failed"); });
     });
 
-    started_ = true;
+    state_->started_ = true;
     return true;
 }
 
 // Waits for a packet to write; null once stopped.
 __unsafe std::unique_ptr<apacket> BlockingConnectionAdapter::NextWrite() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    while (!stopped_ && write_queue_.empty()) cv_.wait(lock);
+    std::unique_lock<std::mutex> lock(state_->mutex_);
+    while (!state_->stopped_ && state_->write_queue_.empty()) state_->cv_.wait(lock);
 
-    if (stopped_) {
+    if (state_->stopped_) {
         return nullptr;
     }
 
-    std::unique_ptr<apacket> packet = std::move(write_queue_.front());
-    write_queue_.pop_front();
+    std::unique_ptr<apacket> packet = std::move(state_->write_queue_.front());
+    state_->write_queue_.pop_front();
     return packet;
 }
 
 __unsafe void BlockingConnectionAdapter::StartReadThread() {
-    read_thread_ = std::thread([this]() {
+    state_->read_thread_ = std::thread([this]() {
         DLOG(ADB) << Serial() << ": read thread spawning";
         while (true) {
             auto packet = std::make_unique<apacket>();
-            if (!underlying_->Read(packet.get())) {
+            if (!state_->underlying_->Read(packet.get())) {
                 DLOG(ADB) << Serial() << ": read failed";
                 break;
             }
@@ -646,90 +631,103 @@ __unsafe void BlockingConnectionAdapter::StartReadThread() {
                 return;
             }
         }
-        std::call_once(this->error_flag_, [this]() { transport_->HandleError("read failed"); });
+        std::call_once(state_->error_flag_, [this]() { transport_->HandleError("read failed"); });
     });
 }
 
 __unsafe bool BlockingConnectionAdapter::DoTlsHandshake(RSA* key, std::string* auth_key) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (read_thread_.joinable()) {
-        read_thread_.join();
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    if (state_->read_thread_.joinable()) {
+        state_->read_thread_.join();
     }
     // A Stop() that ran between the STLS packet and this lock has already taken and joined the
     // threads; a read thread started now would never be joined, and ~std::thread on it aborts.
-    if (stopped_) {
+    if (state_->stopped_) {
         return false;
     }
-    bool success = this->underlying_->DoTlsHandshake(key, auth_key);
+    bool success = state_->underlying_->DoTlsHandshake(key, auth_key);
     StartReadThread();
     return success;
 }
 
 __unsafe void BlockingConnectionAdapter::Reset() {
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!started_) {
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        if (!state_->started_) {
             DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): not started";
             return;
         }
 
-        if (stopped_) {
+        if (state_->stopped_) {
             DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): already stopped";
             return;
         }
     }
 
     DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): resetting";
-    this->underlying_->Reset();
+    state_->underlying_->Reset();
     Stop();
 }
 
 __unsafe void BlockingConnectionAdapter::Stop() {
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!started_) {
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        if (!state_->started_) {
             DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): not started";
             return;
         }
 
-        if (stopped_) {
+        if (state_->stopped_) {
             DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): already stopped";
             return;
         }
 
-        stopped_ = true;
+        state_->stopped_ = true;
     }
 
     DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): stopping";
 
-    this->underlying_->Close();
-    this->cv_.notify_one();
+    state_->underlying_->Close();
+    state_->cv_.notify_one();
 
     // Move the threads out into locals with the lock taken, and then unlock to let them exit.
     std::thread read_thread;
     std::thread write_thread;
 
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        read_thread = std::move(read_thread_);
-        write_thread = std::move(write_thread_);
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        read_thread = std::move(state_->read_thread_);
+        write_thread = std::move(state_->write_thread_);
     }
 
     read_thread.join();
     write_thread.join();
 
     DLOG(ADB) << "BlockingConnectionAdapter(" << Serial() << "): stopped";
-    std::call_once(this->error_flag_, [this]() { transport_->HandleError("requested stop"); });
+    std::call_once(state_->error_flag_, [this]() { transport_->HandleError("requested stop"); });
 }
 
 __unsafe bool BlockingConnectionAdapter::Write(std::unique_ptr<apacket> packet) {
     {
-        std::lock_guard<std::mutex> lock(this->mutex_);
-        write_queue_.emplace_back(std::move(packet));
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        state_->write_queue_.emplace_back(std::move(packet));
     }
 
-    cv_.notify_one();
+    state_->cv_.notify_one();
     return true;
+}
+
+ConnectionSlot::ConnectionSlot() : state_(new State()) {}
+ConnectionSlot::~ConnectionSlot() {
+    delete state_;
+}
+std::shared_ptr<Connection> ConnectionSlot::get() const {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    return state_->connection_;
+}
+void ConnectionSlot::set(std::shared_ptr<Connection> connection) {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    state_->connection_ = std::move(connection);
 }
 
 FdConnection::FdConnection(unique_fd fd) : fd_(std::move(fd)) {}
@@ -946,7 +944,7 @@ void send_packet(apacket* p, atransport* t) {
         p->msg.data_check = calculate_apacket_checksum(p);
     }
 
-    DLOG(TRANSPORT) << dump_packet(t->name.c_str(), "to remote", p);
+    DLOG(TRANSPORT) << dump_packet(t->name, "to remote", *p);
 
     if (t == nullptr) {
         LOG(FATAL) << "Transport is null";
@@ -1060,7 +1058,7 @@ class __unsafe DeviceTrackers {
 
     // Closes the peer of a closing tracker, as the peer would otherwise point at freed memory.
     __unsafe static void close_peer(asocket* socket) {
-        asocket* peer = socket->peer;
+        asocket* peer = socket->peer.get();
         if (peer) {
             peer->peer = nullptr;
             peer->close(peer);
@@ -1068,7 +1066,7 @@ class __unsafe DeviceTrackers {
     }
 
     __unsafe static int enqueue_to_peer(asocket* socket, apacket::payload_type data) {
-        asocket* peer = socket->peer;
+        asocket* peer = socket->peer.get();
         return peer->enqueue(peer, std::move(data));
     }
 
@@ -1131,10 +1129,17 @@ asocket* create_device_tracker(TrackerOutputType output_type) {
     return DeviceTrackers::make(output_type);
 }
 
+using TransportPredicate = std::function<bool(const atransport*)>;
+
+// Trusted: a std::function given a raw pointer. The caller's predicate may read |t| during the call.
+__unsafe static bool holds(const TransportPredicate& predicate, const atransport* t) {
+    return predicate(t);
+}
+
 // Check if all of the USB transports are connected.
 bool iterate_transports(std::function<bool(const atransport*)> fn) {
     const auto& f = fn;
-    return TransportRegistry::each(true, [&f](atransport* t) { return f(t); });
+    return TransportRegistry::each(true, [&f](atransport* t) { return holds(f, t); });
 }
 
 // Call this function each time the transport list has changed.
@@ -1274,7 +1279,7 @@ static void transport_destroy(atransport* t) {
             // We need to clear the transport's keys, so that on the next connection, it tries
             // again from the beginning.
             t->ResetKeys();
-            ReconnectHandler::Get().TrackTransport(t);
+            track_reconnect(t);
             return;
         }
 #endif
@@ -1448,7 +1453,10 @@ atransport* acquire_one_transport(TransportType type, const char* transport_name
     TransportRegistry::each_with(
             false, choice,
             [type, &transport_name, transport_id](TransportChoice& c, const atransport* t) {
-                return choose_transport(c, t, type, transport_name, transport_id);
+                TransportChoice next = std::move(c);
+                const bool more = choose_transport(next, t, type, transport_name, transport_id);
+                c = std::move(next);
+                return more;
             });
     if (choice.ambiguous) set_flag(is_ambiguous);
     atransport* result = choice.id ? TransportRegistry::find_id(choice.id) : nullptr;
@@ -1640,7 +1648,7 @@ bool atransport::HandleRead(std::unique_ptr<apacket> p) {
         return false;
     }
 
-    DLOG(TRANSPORT) << dump_packet(name.c_str(), "from remote", p.get());
+    DLOG(TRANSPORT) << dump_packet(name, "from remote", *p);
 
     // This needs to run on the looper thread since the associated fdevent
     // message pump exists in that context.
@@ -1780,7 +1788,7 @@ __unsafe void atransport::RemoveDisconnect(adisconnect* disconnect) {
 
 __unsafe void atransport::RunDisconnects() {
     for (const auto& disconnect : disconnects_) {
-        disconnect->func(disconnect->opaque, this);
+        disconnect->func(disconnect->opaque.get(), this);
     }
     disconnects_.clear();
 }
@@ -1912,7 +1920,8 @@ static void append_transport_info(std::string& result, std::string_view key,
     result += sanitize(value, alphanumeric);
 }
 
-static void append_transport(const atransport* t, std::string& result, bool long_listing) {
+static std::string transport_line(const atransport* t, bool long_listing) {
+    std::string result;
     std::string serial = t->name;
     if (serial.empty()) {
         serial = "(no serial number)";
@@ -1940,16 +1949,17 @@ static void append_transport(const atransport* t, std::string& result, bool long
         result += std::to_string(t->id);
     }
     result += '\n';
+    return result;
 }
 
 static std::string transportListToText(bool long_listing) {
     std::string result;
     if (long_listing) {
         TransportRegistry::each_sorted(
-                result, [](std::string& r, const atransport* t) { append_transport(t, r, true); });
+                result, [](std::string& r, const atransport* t) { r += transport_line(t, true); });
     } else {
         TransportRegistry::each_sorted(
-                result, [](std::string& r, const atransport* t) { append_transport(t, r, false); });
+                result, [](std::string& r, const atransport* t) { r += transport_line(t, false); });
     }
     return result;
 }
@@ -1970,7 +1980,7 @@ std::string list_transports(TrackerOutputType outputType) {
 void close_devices(std::function<bool(const atransport*)> predicate, bool reset) {
     const auto& pred = predicate;
     TransportRegistry::each(false, [&pred, reset](atransport* t) {
-        if (!pred(t)) {
+        if (!holds(pred, t)) {
             return true;
         }
 

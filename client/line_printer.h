@@ -39,10 +39,10 @@ struct LinePrinter {
 
  private:
   /// Whether we can do fancy terminal control codes.
-  bool smart_terminal_;
+  bool smart_terminal_ = false;
 
   /// Whether the caret is at the beginning of a blank line.
-  bool have_blank_line_;
+  bool have_blank_line_ = false;
 
   /// The last printed info line when printing to a dumb terminal.
   std::string info_line_;

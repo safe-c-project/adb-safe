@@ -20,8 +20,13 @@
 #include <tuple>
 
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 
+#ifndef __SAFE_CXX__
 extern bool gListenAll;
+#endif
+// gListenAll: whether to listen on all interfaces (adb -a). Set once, while parsing arguments.
+__unsafe bool listen_all();
 
 // Returns true if the argument starts with a plausible socket prefix.
 bool is_socket_spec(std::string_view spec);

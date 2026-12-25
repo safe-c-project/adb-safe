@@ -103,22 +103,6 @@ static void DecrementActiveConnections() {
 
 #endif
 
-#ifndef __SAFE_CXX__
-#define __unsafe
-#endif
-
-// adb_trace.h's DLOG indexes the C array adb_trace_severity. Read it through one unchecked
-// accessor so the log statements in this file stay checked (as in sockets.cpp).
-__unsafe static bool adb_trace_on(AdbTrace tag) {
-    return ADB_TRACE_IS_ON(tag, android::base::DEBUG);
-}
-#undef DLOG
-#define DLOG(TAG)                      \
-    if (LIKELY(!adb_trace_on(TAG))) \
-        ;                              \
-    else                               \
-        LOG(DEBUG)
-
 // Packet payloads are Blocks: a heap buffer of exactly size() bytes, not NUL-terminated.
 // Checked code cannot form a view of it, so these adapters do, with the length.
 __unsafe static std::string_view payload_view(
@@ -297,6 +281,8 @@ __unsafe static void exit_for_kill_server() {
     exit(0);
 }
 
+__unsafe static std::string build_number() { return android::build::GetBuildNumber(); }
+
 std::string adb_version() {
     // Don't change the format of this --- it's parsed by ddmlib.
     return android::base::StringPrintf(
@@ -305,7 +291,7 @@ std::string adb_version() {
             "Installed as %s\n"
             "Running on %s\n",
             ADB_VERSION_MAJOR, ADB_VERSION_MINOR, ADB_SERVER_VERSION, PLATFORM_TOOLS_VERSION,
-            android::build::GetBuildNumber().c_str(), android::base::GetExecutablePath().c_str(),
+            build_number().c_str(), android::base::GetExecutablePath().c_str(),
             GetOSVersion().c_str());
 }
 
@@ -523,7 +509,7 @@ std::string get_connection_string() {
         "features=%s", FeatureSetToString(supported_features()).c_str()));
 
     return android::base::StringPrintf(
-        "%s::%s", adb_device_banner,
+        "%s::%s", get_device_banner().c_str(),
         android::base::Join(connection_properties, ';').c_str());
 }
 
@@ -750,18 +736,19 @@ void handle_packet(apacket* p, atransport* t) {
             break;
         }
 
-        s->peer = create_remote_socket(msg.arg0, t);
-        s->peer->peer = s;
+        connect_peers(s, create_remote_socket(msg.arg0, t));
+        const unsigned local_id = s->id;
+        const unsigned remote_id = s->peer->id;
 
         if (t->SupportsDelayedAck()) {
             DLOG(PACKETS) << "delayed ack available: send buffer = " << send_bytes;
             s->available_send_bytes = send_bytes;
 
             // TODO: Make this adjustable at connection time?
-            send_ready(s->id, s->peer->id, t, INITIAL_DELAYED_ACK_BYTES);
+            send_ready(local_id, remote_id, t, INITIAL_DELAYED_ACK_BYTES);
         } else {
             DLOG(PACKETS) << "delayed ack unavailable";
-            send_ready(s->id, s->peer->id, t, 0);
+            send_ready(local_id, remote_id, t, 0);
         }
 
         socket_ready(s);
@@ -789,7 +776,7 @@ void handle_packet(apacket* p, atransport* t) {
                     break;
                 }
 
-                if (s->peer == nullptr) {
+                if (s->peer.get() == nullptr) {
                     /* On first READY message, create the connection. */
                     s->peer = create_remote_socket(msg.arg0, t);
                     s->peer->peer = s;
@@ -826,7 +813,7 @@ void handle_packet(apacket* p, atransport* t) {
                  * other devices. To avoid this, only allow this if the local
                  * socket has a peer on the same transport.
                  */
-                if (msg.arg0 == 0 && s->peer && s->peer->transport != t) {
+                if (msg.arg0 == 0 && s->peer.get() && s->peer->transport.get() != t) {
                     DLOG(ADB) << android::base::StringPrintf(
                             "Invalid A_CLSE(0, %u) from transport %s, expected transport %s",
                             msg.arg1, t->name.c_str(), s->peer->transport->name.c_str());
@@ -1137,7 +1124,7 @@ int launch_server(const std::string& socket_spec, const char* one_device) {
     }
 
     std::vector<std::string> child_argv = {"adb", "-L", socket_spec};
-    if (gListenAll) {
+    if (listen_all()) {
         child_argv.push_back("-a");
     }
     child_argv.push_back("fork-server");
@@ -1297,7 +1284,7 @@ int launch_server(const std::string& socket_spec, const char* one_device) {
     child_argv.push_back(std::string("adb"));
     child_argv.push_back(std::string("-L"));
     child_argv.push_back(socket_spec);
-    if (gListenAll) {
+    if (listen_all()) {
         child_argv.push_back(std::string("-a"));
     }
     child_argv.push_back(std::string("fork-server"));
@@ -1355,7 +1342,8 @@ static std::optional<ForwardRequest> parse_forward_request(std::string_view serv
     if (!service.starts_with("forward:") && !service.starts_with("killforward:")) {
         return std::nullopt;
     }
-    ForwardRequest req;
+    std::optional<ForwardRequest> parsed(std::in_place);
+    ForwardRequest& req = *parsed;
     if (service.starts_with("killforward:")) {
         req.kill_forward = true;
         service.remove_prefix(12);
@@ -1377,7 +1365,7 @@ static std::optional<ForwardRequest> parse_forward_request(std::string_view serv
         req.well_formed = req.pieces.size() == 2 && !req.pieces[0].empty() &&
                           !req.pieces[1].empty() && req.pieces[1][0] != '*';
     }
-    return std::make_optional(std::move(req));
+    return parsed;
 }
 
 // The transport a forward request applies to, chosen only for forward/killforward: `fixed`
@@ -1626,6 +1614,14 @@ __unsafe static std::string server_status_string() {
     return server_status_string;
 }
 
+// Clears s->transport and returns what it was. The transport is not part of the socket; the borrow the
+// checker sees is only stricter.
+__unsafe static atransport* take_transport(asocket* s ADB_LIFETIMEBOUND) {
+    atransport* t = s->transport.get();
+    s->transport = nullptr;
+    return t;
+}
+
 HostRequestResult handle_host_request(std::string_view service, TransportType type,
                                       const char* serial, TransportId transport_id, int reply_fd,
                                       asocket* s) {
@@ -1710,7 +1706,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     if (service == "features") {
         std::string error;
         atransport* t =
-                s->transport ? s->transport
+                s->transport.get() ? s->transport.get()
                              : TransportLookup::acquire(type, serial, transport_id, error);
         if (t != nullptr) {
             SendOkay(reply_fd, FeatureSetToString(t->features()));
@@ -1779,7 +1775,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     if (service == "get-serialno") {
         std::string error;
         atransport* t =
-                s->transport ? s->transport
+                s->transport.get() ? s->transport.get()
                              : TransportLookup::acquire(type, serial, transport_id, error);
         if (t) {
             SendOkay(reply_fd, !t->name.empty() ? t->name : "unknown");
@@ -1791,7 +1787,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     if (service == "get-devpath") {
         std::string error;
         atransport* t =
-                s->transport ? s->transport
+                s->transport.get() ? s->transport.get()
                              : TransportLookup::acquire(type, serial, transport_id, error);
         if (t) {
             SendOkay(reply_fd, !t->devpath.empty() ? t->devpath : "unknown");
@@ -1803,7 +1799,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     if (service == "get-state") {
         std::string error;
         atransport* t =
-                s->transport ? s->transport
+                s->transport.get() ? s->transport.get()
                              : TransportLookup::acquire(type, serial, transport_id, error);
         if (t) {
             SendOkay(reply_fd, to_string(t->GetConnectionState()));
@@ -1832,7 +1828,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
 
     if (service == "reconnect") {
         std::string response;
-        atransport* t = s->transport ? s->transport
+        atransport* t = s->transport.get() ? s->transport.get()
                                      : TransportLookup::acquire(type, serial, transport_id,
                                                                response, true);
         if (t != nullptr) {
@@ -1846,15 +1842,21 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
 
     if (service == "attach") {
         std::string error;
-        atransport* t = s->transport ? s->transport
-                                     : TransportLookup::acquire(type, serial, transport_id,
-                                                               error, true);
+        // HACK:
+        // Detaching the transport will lead to all of its sockets being closed,
+        // but we're handling one of those sockets right now!
+        //
+        // Mark the socket as not having a transport, knowing that it'll be cleaned up by the
+        // function that called us.
+        atransport* t = s->transport.get()
+                                ? take_transport(s)
+                                : TransportLookup::acquire(type, serial, transport_id, error, true);
         if (!t) {
             SendFail(reply_fd, error);
             return HostRequestResult::Handled;
         }
 
-        attached_devices.RegisterAttach(t->serial_name());
+        register_attached_device(t->serial_name());
         std::string attach_error = error;
         if (attach_transport(t, attach_error)) {
             SendOkay(reply_fd,
@@ -1867,7 +1869,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
 
     if (service == "detach") {
         std::string error;
-        atransport* t = s->transport ? s->transport
+        atransport* t = s->transport.get() ? s->transport.get()
                                      : TransportLookup::acquire(type, serial, transport_id,
                                                                error, true);
         if (!t) {
@@ -1875,15 +1877,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
             return HostRequestResult::Handled;
         }
 
-        // HACK:
-        // Detaching the transport will lead to all of its sockets being closed,
-        // but we're handling one of those sockets right now!
-        //
-        // Mark the socket as not having a transport, knowing that it'll be cleaned up by the
-        // function that called us.
-        s->transport = nullptr;
-
-        attached_devices.RegisterDetach(t->serial_name());
+        register_detached_device(t->serial_name());
         std::string detach_error = error;
         if (detach_transport(t, detach_error)) {
             SendOkay(reply_fd,
@@ -1897,8 +1891,8 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     // The service went through a C string here, so it ends at its first NUL.
     std::string service_str(service);
     // s->transport is read here rather than when the acquirer ran; nothing in between changes it.
-    if (handle_forward_request_impl(c_string_view(service_str.c_str()), s->transport != nullptr,
-                                    s->transport, type, serial, transport_id, reply_fd)) {
+    if (handle_forward_request_impl(c_string_view(service_str.c_str()), s->transport.get() != nullptr,
+                                    s->transport.get(), type, serial, transport_id, reply_fd)) {
         return HostRequestResult::Handled;
     }
 

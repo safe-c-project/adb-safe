@@ -74,6 +74,14 @@ using namespace std::string_literals;
 
 DefaultStandardStreamsCallback DEFAULT_STANDARD_STREAMS_CALLBACK(nullptr, nullptr);
 
+int send_shell_command(const std::string& command, bool disable_shell_protocol) {
+    return send_shell_command(command, disable_shell_protocol, &DEFAULT_STANDARD_STREAMS_CALLBACK);
+}
+
+int read_and_dump(borrowed_fd fd, bool use_shell_protocol) {
+    return read_and_dump(fd, use_shell_protocol, &DEFAULT_STANDARD_STREAMS_CALLBACK);
+}
+
 static std::string product_file(const std::string& file) {
     const char* ANDROID_PRODUCT_OUT = getenv("ANDROID_PRODUCT_OUT");
     if (ANDROID_PRODUCT_OUT == nullptr) {

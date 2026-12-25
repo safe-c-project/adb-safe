@@ -50,5 +50,5 @@ struct UsbConnection : public BlockingConnection {
     void Close() override final;
     virtual void Reset() override final;
 
-    usb_handle* handle_;
+    UncheckedPtr<usb_handle> handle_;
 };

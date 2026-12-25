@@ -92,5 +92,7 @@ std::optional<std::string> adb_get_server_executable_path();
 [[noreturn]] void perror_exit(const char* _Nonnull fmt, ...) __attribute__((__format__(__printf__, 1, 2)));
 
 // Globally acccesible argv/envp, for the purpose of re-execing adb.
+#ifndef __SAFE_CXX__
 extern const char* _Nullable * _Nullable __adb_argv;
 extern const char* _Nullable * _Nullable __adb_envp;
+#endif

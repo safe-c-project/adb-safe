@@ -68,7 +68,7 @@ class AdbUsbConnection : public BlockingConnection {
   private:
     int ReadMessage(amessage* msg);
     int ReadPayload(apacket* p);
-    std::unique_ptr<AdbUsbNative> native_;
+    std::unique_ptr<AdbUsbNative> ADB_NULLABLE native_;
 };
 
 namespace libadbusbconnection {

@@ -40,15 +40,12 @@
 
 #include "pairing.pb.h"
 #include "pairing_header.h"
+#include "safe_cxx.h"
 
 // A protobuf built with abseil (Homebrew's) includes absl/log/log.h from pairing.pb.h, and its
 // LOG replaces libbase's: this file's errors then go to absl's stderr sink instead of the adb log.
 #undef LOG
 #define LOG(severity) LOGGING_PREAMBLE(severity) && LOG_STREAM(severity)
-
-#ifndef __SAFE_CXX__
-#define __unsafe
-#endif
 
 using namespace adb;
 using TlsError = tls::TlsConnection::TlsError;

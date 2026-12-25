@@ -26,6 +26,7 @@
 
 #include "adb_unique_fd.h"
 #include "fdevent/fdevent.h"
+#include "safe_cxx.h"
 #include "types.h"
 
 class atransport;
@@ -80,7 +81,7 @@ struct asocket {
     // End Local socket fields
 
     // the asocket we are connected to
-    asocket* peer = nullptr;
+    UncheckedPtr<asocket> peer;
 
     /* enqueue is called by our peer when it has data
      * for us.  It should return 0 if we can accept more
@@ -108,7 +109,7 @@ struct asocket {
     void (*close)(asocket* s) = nullptr;
 
     /* A socket is bound to atransport */
-    atransport* transport = nullptr;
+    UncheckedPtr<atransport> transport;
 
     size_t get_max_payload() const;
 
@@ -116,7 +117,7 @@ struct asocket {
     //       struct with random use-specific fields stuffed into it.
 
     // Start Local socket fields
-    fdevent* fde = nullptr;
+    UncheckedPtr<fdevent> fde;
     int fd = -1;
 
     // Queue of data that we've received from our peer, and are waiting to write into fd.
@@ -145,6 +146,9 @@ asocket* create_local_socket(unique_fd fd);
 asocket* create_local_service_socket(std::string_view destination, atransport* transport);
 
 asocket *create_remote_socket(unsigned id, atransport *t);
+
+// Makes a and b each other's peer. Trusted: close() on either one closes or unlinks the other.
+__unsafe void connect_peers(asocket* a, asocket* b);
 void connect_to_remote(asocket* s, std::string_view destination);
 
 #if ADB_HOST
