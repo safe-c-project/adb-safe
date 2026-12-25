@@ -17,6 +17,7 @@
 #pragma once
 
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 
 #include <optional>
 #include <string>
@@ -38,14 +39,15 @@ constexpr int kMaxSignatureSize = 8096;  // incrementalfs.h
 
 constexpr std::string_view IDSIG = ".idsig";
 
-std::vector<int32_t> PriorityBlocksForFile(const std::string& filepath, borrowed_fd fd,
+// Trusted until incremental_utils.cpp is ported: it reads only the user's own files.
+__unsafe std::vector<int32_t> PriorityBlocksForFile(const std::string& filepath, borrowed_fd fd,
                                            Size fileSize);
 
-Size verity_tree_blocks_for_file(Size fileSize);
-Size verity_tree_size_for_file(Size fileSize);
+__unsafe Size verity_tree_blocks_for_file(Size fileSize);
+__unsafe Size verity_tree_size_for_file(Size fileSize);
 
 std::optional<std::pair<std::vector<char>, int32_t>> read_id_sig_headers(borrowed_fd fd,
                                                                          std::string* error);
-std::optional<std::pair<off64_t, ssize_t>> skip_id_sig_headers(borrowed_fd fd, std::string* error);
+__unsafe std::optional<std::pair<off64_t, ssize_t>> skip_id_sig_headers(borrowed_fd fd, std::string* error);
 
 }  // namespace incremental

@@ -21,12 +21,15 @@
 #include <google/protobuf/text_format.h>
 
 #include <stdlib.h>
+#include <charconv>
 #include <optional>
 
 #include "adb.h"
 #include "adb_client.h"
 #include "adb_unique_fd.h"
 #include "transport.h"
+
+#include "safe_cxx.h"
 
 // Callback used to handle the standard streams (stdout and stderr) sent by the
 // device's upon receiving a command.
@@ -52,7 +55,8 @@ class StandardStreamsCallbackInterface {
     virtual int Done(int status) = 0;
 
   protected:
-    static bool SendTo(std::string* string, FILE* stream, const char* buffer, size_t length,
+    // Trusted: |buffer| holds |length| bytes, |string| may be null, and |stream| is open.
+    __unsafe static bool SendTo(std::string* string, FILE* stream, const char* buffer, size_t length,
                        bool returnErrors) {
         if (string != nullptr) {
             string->append(buffer, length);
@@ -74,10 +78,10 @@ class DefaultStandardStreamsCallback : public StandardStreamsCallbackInterface {
   public:
     // If |stdout_str| is non-null, OnStdoutReceived will append to it.
     // If |stderr_str| is non-null, OnStderrReceived will append to it.
-    DefaultStandardStreamsCallback(std::string* stdout_str, std::string* stderr_str)
+    __unsafe DefaultStandardStreamsCallback(std::string* stdout_str, std::string* stderr_str)
         : stdout_str_(stdout_str), stderr_str_(stderr_str), returnErrors_(false) {
     }
-    DefaultStandardStreamsCallback(std::string* stdout_str, std::string* stderr_str,
+    __unsafe DefaultStandardStreamsCallback(std::string* stdout_str, std::string* stderr_str,
                                    bool returnErrors)
         : stdout_str_(stdout_str), stderr_str_(stderr_str), returnErrors_(returnErrors) {
     }
@@ -93,13 +97,13 @@ class DefaultStandardStreamsCallback : public StandardStreamsCallbackInterface {
     }
 
     // Send to local standard input stream (or stdout_str if one was provided).
-    bool SendToOut(const char* buffer, size_t length) {
-        return SendTo(stdout_str_, stdout, buffer, length, returnErrors_);
+    __unsafe bool SendToOut(const char* buffer, size_t length) {
+        return SendTo(stdout_str_.get(), stdout, buffer, length, returnErrors_);
     }
 
     // Send to local standard error stream (or stderr_str if one was provided).
-    bool SendToErr(const char* buffer, size_t length) {
-        return SendTo(stderr_str_, stderr, buffer, length, returnErrors_);
+    __unsafe bool SendToErr(const char* buffer, size_t length) {
+        return SendTo(stderr_str_.get(), stderr, buffer, length, returnErrors_);
     }
 
     int Done(int status) {
@@ -111,9 +115,10 @@ class DefaultStandardStreamsCallback : public StandardStreamsCallbackInterface {
     }
 
   private:
-    std::string* stdout_str_;
-    std::string* stderr_str_;
-    bool returnErrors_;
+    // The caller's strings, which must outlive this.
+    UncheckedPtr<std::string> stdout_str_;
+    UncheckedPtr<std::string> stderr_str_;
+    bool returnErrors_ = false;
 
     DISALLOW_COPY_AND_ASSIGN(DefaultStandardStreamsCallback);
 };
@@ -127,7 +132,9 @@ class SilentStandardStreamsCallbackInterface : public StandardStreamsCallbackInt
 };
 
 // Singleton.
+#ifndef __SAFE_CXX__
 extern DefaultStandardStreamsCallback DEFAULT_STANDARD_STREAMS_CALLBACK;
+#endif
 
 // Prints out human-readable form of the protobuf message received in binary format.
 // Expected input is a stream of (<hex4>, [binary protobuf]).
@@ -144,35 +151,34 @@ class ProtoBinaryToText : public DefaultStandardStreamsCallback {
         std::copy_n(b, l, std::back_inserter(buffer_));
 
         // Do we have at least the header?
-        if (buffer_.size() < kHeader_size) {
-            return true;
-        }
+        while (buffer_.size() >= kHeader_size) {
+            // We have a header. Convert <hex4> to size_t and check if we have received all
+            // the payload.
+            size_t expected_size = 0;
+            const char* header_end = buffer_.data() + kHeader_size;
+            auto [end, error] = std::from_chars(buffer_.data(), header_end, expected_size, 16);
+            if (error != std::errc() || end != header_end) {
+                fprintf(stderr, "adb: malformed message size\n");
+                buffer_.clear();
+                return false;
+            }
 
-        // We have a header. Convert <hex4> to size_t and check if we have received all
-        // the payload.
-        const std::string expected_size_hex = std::string(buffer_.data(), kHeader_size);
-        const size_t expected_size = strtoull(expected_size_hex.c_str(), nullptr, 16);
+            // Do we have the header + all expected payload?
+            if (buffer_.size() < expected_size + kHeader_size) {
+                return true;
+            }
 
-        // Do we have the header + all expected payload?
-        if (buffer_.size() < expected_size + kHeader_size) {
-            return true;
-        }
+            // Convert binary to text proto.
+            T binary_proto;
+            binary_proto.ParseFromString(std::string(buffer_.data() + kHeader_size, expected_size));
+            std::string string_proto;
+            google::protobuf::TextFormat::PrintToString(binary_proto, &string_proto);
 
-        // Convert binary to text proto.
-        T binary_proto;
-        binary_proto.ParseFromString(std::string(buffer_.data() + kHeader_size, expected_size));
-        std::string string_proto;
-        google::protobuf::TextFormat::PrintToString(binary_proto, &string_proto);
+            // Drop bytes that we just consumed.
+            buffer_.erase(buffer_.begin(), buffer_.begin() + kHeader_size + expected_size);
 
-        // Drop bytes that we just consumed.
-        buffer_.erase(buffer_.begin(), buffer_.begin() + kHeader_size + expected_size);
-
-        SendToOut(message.data(), message.length());
-        SendToOut(string_proto.data(), string_proto.length());
-
-        // Recurse if there is still data in our buffer (there may be more messages).
-        if (!buffer_.empty()) {
-            OnStdoutReceived("", 0);
+            SendToOut(message.data(), message.length());
+            SendToOut(string_proto.data(), string_proto.length());
         }
 
         return true;
@@ -180,6 +186,7 @@ class ProtoBinaryToText : public DefaultStandardStreamsCallback {
 
   private:
     DISALLOW_COPY_AND_ASSIGN(ProtoBinaryToText);
+
     // We buffer bytes here until we get all the header and payload bytes
     std::vector<char> buffer_;
     std::string message;
@@ -188,24 +195,27 @@ class ProtoBinaryToText : public DefaultStandardStreamsCallback {
 int adb_commandline(int argc, const char** argv);
 
 // Helper retrieval function.
-const std::optional<FeatureSet>& adb_get_feature_set_or_die();
+std::optional<FeatureSet> adb_get_feature_set_or_die();
 
 bool copy_to_file(int inFd, int outFd);
 
 // Connects to the device "shell" service with |command| and prints the
 // resulting output.
 // if |callback| is non-null, stdout/stderr output will be handled by it.
-int send_shell_command(
-        const std::string& command, bool disable_shell_protocol = false,
-        StandardStreamsCallbackInterface* callback = &DEFAULT_STANDARD_STREAMS_CALLBACK);
+__unsafe int send_shell_command(const std::string& command, bool disable_shell_protocol,
+                       StandardStreamsCallbackInterface* callback);
+// The same, printed to stdout and stderr.
+__unsafe int send_shell_command(const std::string& command, bool disable_shell_protocol = false);
 
 // Reads from |fd| and prints received data. If |use_shell_protocol| is true
 // this expects that incoming data will use the shell protocol, in which case
 // stdout/stderr are routed independently and the remote exit code will be
 // returned.
 // if |callback| is non-null, stdout/stderr output will be handled by it.
-int read_and_dump(borrowed_fd fd, bool use_shell_protocol = false,
-                  StandardStreamsCallbackInterface* callback = &DEFAULT_STANDARD_STREAMS_CALLBACK);
+int read_and_dump(borrowed_fd fd, bool use_shell_protocol,
+                  StandardStreamsCallbackInterface* callback);
+// The same, printed to stdout and stderr.
+int read_and_dump(borrowed_fd fd, bool use_shell_protocol = false);
 
 // Connects to the device "abb" service with |command| and returns the fd.
 template <typename ContainerT>

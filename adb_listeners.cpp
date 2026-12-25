@@ -14,22 +14,25 @@
  * limitations under the License.
  */
 
+#include "sysdeps.h"
 #include "adb_listeners.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 
 #include <algorithm>
-#include <list>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <android-base/thread_annotations.h>
 #include <cutils/sockets.h>
 
+#include "socket.h"
 #include "socket_spec.h"
-#include "sysdeps.h"
 #include "transport.h"
 
 // A listener is an entity which binds to a local port and, upon receiving a connection on that
@@ -43,18 +46,23 @@ class alistener {
     alistener(const std::string& _local_name, const std::string& _connect_to);
     ~alistener();
 
-    bool isSmartSocket() { return connect_to == kSmartSocketConnectTo; }
+    bool isSmartSocket() const { return connect_to == kSmartSocketConnectTo; }
 
-    fdevent* fde = nullptr;
-    int fd = -1;
+    // Has |transport| remove this listener when it goes away. Trusted: the transport keeps a pointer
+    // to this object, which the destructor takes back.
+    __unsafe void remove_with_transport();
+
+    UncheckedPtr<fdevent> fde;
 
     std::string local_name;
     std::string connect_to;
-    atransport* transport = nullptr;
+    // Cleared by listener_disconnect before the transport is freed.
+    UncheckedPtr<atransport> transport;
     adisconnect disconnect;
 
   private:
-    DISALLOW_COPY_AND_ASSIGN(alistener);
+    alistener(const alistener&) = delete;
+    alistener& operator=(const alistener&) = delete;
 };
 
 alistener::alistener(const std::string& _local_name, const std::string& _connect_to)
@@ -63,27 +71,43 @@ alistener::alistener(const std::string& _local_name, const std::string& _connect
 
 alistener::~alistener() {
     // Closes the corresponding fd.
-    fdevent_destroy(fde);
+    fdevent_destroy(fde.get());
 
-    if (transport) {
-        transport->RemoveDisconnect(&disconnect);
+    if (transport.get()) {
+        transport->RemoveDisconnect(out_param(disconnect));
     }
 }
 
-// listener_list retains ownership of all created alistener objects. Removing an alistener from
-// this list will cause it to be deleted.
-static auto& listener_list_mutex = *new std::mutex();
-typedef std::list<std::unique_ptr<alistener>> ListenerList;
-static ListenerList& listener_list GUARDED_BY(listener_list_mutex) = *new ListenerList();
+// The list owns all created alistener objects. Removing an alistener from it deletes it. Each is on
+// the heap, because its fdevent and its transport hold pointers to it.
+typedef std::vector<std::unique_ptr<alistener>> ListenerList;
+class __unsafe Listeners {
+  public:
+    __unsafe static std::mutex& mutex() {
+        static auto& mutex = *new std::mutex();
+        return mutex;
+    }
+    __unsafe static ListenerList& list() REQUIRES(mutex()) {
+        static auto& list = *new ListenerList();
+        return list;
+    }
+};
+
+__unsafe static int accept_connection(int fd) {
+    return adb_socket_accept(fd, nullptr, nullptr);
+}
+
+__unsafe static void set_receive_buffer(int fd, int size) {
+    adb_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+}
 
 #if ADB_HOST
-static void ss_listener_event_func(int _fd, unsigned ev, void *_l) {
+static void ss_listener_event_func(int _fd, unsigned ev, void*) {
     if (ev & FDE_READ) {
-        unique_fd fd(adb_socket_accept(_fd, nullptr, nullptr));
+        unique_fd fd(accept_connection(_fd));
         if (fd < 0) return;
 
-        int rcv_buf_size = CHUNK_SIZE;
-        adb_setsockopt(fd.get(), SOL_SOCKET, SO_RCVBUF, &rcv_buf_size, sizeof(rcv_buf_size));
+        set_receive_buffer(fd.get(), CHUNK_SIZE);
 
         asocket* s = create_local_socket(std::move(fd));
         if (s) {
@@ -94,12 +118,12 @@ static void ss_listener_event_func(int _fd, unsigned ev, void *_l) {
 }
 #endif
 
-static void listener_event_func(int _fd, unsigned ev, void* _l)
-{
+// Trusted: |_l| is the alistener that owns the fdevent.
+__unsafe static void listener_event_func(int _fd, unsigned ev, void* _l) {
     alistener* listener = reinterpret_cast<alistener*>(_l);
 
     if (ev & FDE_READ) {
-        unique_fd fd(adb_socket_accept(_fd, nullptr, nullptr));
+        unique_fd fd(accept_connection(_fd));
         if (fd < 0) {
             return;
         }
@@ -113,86 +137,83 @@ static void listener_event_func(int _fd, unsigned ev, void* _l)
     }
 }
 
-// Called as a transport disconnect function. |arg| is the raw alistener*.
-static void listener_disconnect(void* arg, atransport*) EXCLUDES(listener_list_mutex) {
-    std::lock_guard<std::mutex> lock(listener_list_mutex);
-    for (auto iter = listener_list.begin(); iter != listener_list.end(); ++iter) {
-        if (iter->get() == arg) {
-            (*iter)->transport = nullptr;
-            listener_list.erase(iter);
-            return;
-        }
+// Trusted: called as a transport disconnect function. |arg| is the raw alistener*.
+__unsafe static void listener_disconnect(void* arg, atransport*) {
+    std::lock_guard<std::mutex> lock(Listeners::mutex());
+    ListenerList& listeners = Listeners::list();
+    for (const auto& l : listeners) {
+        if (l.get() == arg) l->transport = nullptr;
     }
+    std::erase_if(listeners, [arg](const auto& l) { return l.get() == arg; });
+}
+
+void alistener::remove_with_transport() {
+    disconnect.opaque = this;
+    disconnect.func = listener_disconnect;
+    transport->AddDisconnect(&disconnect);
 }
 
 // Write the list of current listeners (network redirections) into a string.
-std::string format_listeners() EXCLUDES(listener_list_mutex) {
-    std::lock_guard<std::mutex> lock(listener_list_mutex);
+std::string format_listeners() {
+    std::lock_guard<std::mutex> lock(Listeners::mutex());
+    ListenerList& listeners = Listeners::list();
     std::string result;
-    for (auto& l : listener_list) {
+    for (const auto& l : listeners) {
         if (l->isSmartSocket()) {
             continue;
         }
         //  <device-serial> " " <local-name> " " <remote-name> "\n"
         // Entries from "adb reverse" have no serial.
-        android::base::StringAppendF(
-                &result, "%s %s %s\n",
-                !l->transport->name.empty() ? l->transport->name.c_str() : "(reverse)",
-                l->local_name.c_str(), l->connect_to.c_str());
+        const std::string serial = l->transport->name;
+        result += serial.empty() ? "(reverse)" : serial;
+        result += " " + l->local_name + " " + l->connect_to + "\n";
     }
     return result;
 }
 
-InstallStatus remove_listener(const char* local_name, atransport* transport)
-    EXCLUDES(listener_list_mutex) {
-    std::lock_guard<std::mutex> lock(listener_list_mutex);
-    for (auto iter = listener_list.begin(); iter != listener_list.end(); ++iter) {
-        if (local_name == (*iter)->local_name) {
-            listener_list.erase(iter);
-            return INSTALL_STATUS_OK;
-        }
+InstallStatus remove_listener(const std::string& local_name, atransport* transport) {
+    std::lock_guard<std::mutex> lock(Listeners::mutex());
+    ListenerList& listeners = Listeners::list();
+    // install_listener keeps the names unique.
+    const auto is_named = [&local_name](const auto& l) { return l->local_name == local_name; };
+    if (std::erase_if(listeners, is_named) == 0) {
+        return INSTALL_STATUS_LISTENER_NOT_FOUND;
     }
-    return INSTALL_STATUS_LISTENER_NOT_FOUND;
+    return INSTALL_STATUS_OK;
 }
 
-void remove_all_listeners() EXCLUDES(listener_list_mutex) {
-    std::lock_guard<std::mutex> lock(listener_list_mutex);
-    auto iter = listener_list.begin();
-    while (iter != listener_list.end()) {
-        // Never remove smart sockets.
-        if ((*iter)->connect_to[0] == '*') {
-            ++iter;
-        } else {
-            iter = listener_list.erase(iter);
-        }
-    }
+void remove_all_listeners() {
+    std::lock_guard<std::mutex> lock(Listeners::mutex());
+    ListenerList& listeners = Listeners::list();
+    // Never remove smart sockets.
+    std::erase_if(listeners, [](const auto& l) { return !l->connect_to.starts_with('*'); });
 }
 
 #if ADB_HOST
-void enable_server_sockets() EXCLUDES(listener_list_mutex) {
-    std::lock_guard<std::mutex> lock(listener_list_mutex);
-    for (auto& l : listener_list) {
+void enable_server_sockets() {
+    std::lock_guard<std::mutex> lock(Listeners::mutex());
+    ListenerList& listeners = Listeners::list();
+    for (const auto& l : listeners) {
         if (l->isSmartSocket()) {
-            fdevent_set(l->fde, FDE_READ);
+            fdevent_set(l->fde.get(), FDE_READ);
         }
     }
 }
 
-void close_smartsockets() EXCLUDES(listener_list_mutex) {
-    std::lock_guard<std::mutex> lock(listener_list_mutex);
-    auto pred = [](const std::unique_ptr<alistener>& listener) {
-        return listener->isSmartSocket();
-    };
-    listener_list.remove_if(pred);
+void close_smartsockets() {
+    std::lock_guard<std::mutex> lock(Listeners::mutex());
+    ListenerList& listeners = Listeners::list();
+    std::erase_if(listeners, [](const auto& l) { return l->isSmartSocket(); });
 }
 #endif
 
-InstallStatus install_listener(const std::string& local_name, const char* connect_to,
-                               atransport* transport, int flags, int* resolved_tcp_port,
-                               std::string* error) EXCLUDES(listener_list_mutex) {
-    std::lock_guard<std::mutex> lock(listener_list_mutex);
-    for (auto& l : listener_list) {
-        if (local_name == l->local_name) {
+InstallStatus install_listener(const std::string& local_name, const std::string& connect_to,
+                               atransport* ADB_NULLABLE transport, int flags,
+                               int* ADB_NULLABLE resolved_tcp_port, std::string* error) {
+    std::lock_guard<std::mutex> lock(Listeners::mutex());
+    ListenerList& listeners = Listeners::list();
+    for (auto& l : listeners) {
+        if (l && local_name == l->local_name) {
             // Can't repurpose a smartsocket.
             if (l->isSmartSocket()) {
                 *error = "cannot repurpose smartsocket";
@@ -206,10 +227,10 @@ InstallStatus install_listener(const std::string& local_name, const char* connec
             }
 
             l->connect_to = connect_to;
-            if (l->transport != transport) {
-                l->transport->RemoveDisconnect(&l->disconnect);
+            if (l->transport.get() != transport) {
+                l->transport->RemoveDisconnect(out_param(l->disconnect));
                 l->transport = transport;
-                l->transport->AddDisconnect(&l->disconnect);
+                l->transport->AddDisconnect(out_param(l->disconnect));
             }
             return INSTALL_STATUS_OK;
         }
@@ -218,8 +239,8 @@ InstallStatus install_listener(const std::string& local_name, const char* connec
     auto listener = std::make_unique<alistener>(local_name, connect_to);
 
     int resolved = 0;
-    listener->fd = socket_spec_listen(listener->local_name, error, &resolved);
-    if (listener->fd < 0) {
+    const int fd = socket_spec_listen(listener->local_name, error, out_param(resolved));
+    if (fd < 0) {
         return INSTALL_STATUS_CANNOT_BIND;
     }
 
@@ -231,28 +252,26 @@ InstallStatus install_listener(const std::string& local_name, const char* connec
         }
     }
 
-    close_on_exec(listener->fd);
+    close_on_exec(fd);
     if (listener->isSmartSocket()) {
 #if ADB_HOST
-        listener->fde = fdevent_create(listener->fd, ss_listener_event_func, listener.get());
+        listener->fde = fdevent_create(fd, ss_listener_event_func, listener.get());
 #else
         LOG(FATAL) << "attempted to connect to *smartsocket* in daemon";
 #endif
     } else {
-        listener->fde = fdevent_create(listener->fd, listener_event_func, listener.get());
+        listener->fde = fdevent_create(fd, listener_event_func, listener.get());
     }
     if ((flags & INSTALL_LISTENER_DISABLED) == 0) {
-        fdevent_set(listener->fde, FDE_READ);
+        fdevent_set(listener->fde.get(), FDE_READ);
     }
 
     listener->transport = transport;
 
     if (transport) {
-        listener->disconnect.opaque = listener.get();
-        listener->disconnect.func = listener_disconnect;
-        transport->AddDisconnect(&listener->disconnect);
+        listener->remove_with_transport();
     }
 
-    listener_list.push_back(std::move(listener));
+    listeners.push_back(std::move(listener));
     return INSTALL_STATUS_OK;
 }

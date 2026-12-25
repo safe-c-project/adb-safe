@@ -33,28 +33,18 @@
 using namespace std::chrono_literals;
 using std::chrono::duration_cast;
 
-void invoke_fde(struct fdevent* fde, unsigned events) {
-    if (auto f = std::get_if<fd_func>(&fde->func)) {
-        (*f)(fde->fd.get(), events, fde->arg);
-    } else if (auto f = std::get_if<fd_func2>(&fde->func)) {
-        (*f)(fde, events, fde->arg);
-    } else {
-        __builtin_unreachable();
-    }
-}
-
-std::string dump_fde(const fdevent* fde) {
+std::string dump_fde(const fdevent& fde) {
     std::string state;
-    if (fde->state & FDE_READ) {
+    if (fde.state & FDE_READ) {
         state += "R";
     }
-    if (fde->state & FDE_WRITE) {
+    if (fde.state & FDE_WRITE) {
         state += "W";
     }
-    if (fde->state & FDE_ERROR) {
+    if (fde.state & FDE_ERROR) {
         state += "E";
     }
-    return android::base::StringPrintf("(fdevent %" PRIu64 ": fd %d %s)", fde->id, fde->fd.get(),
+    return android::base::StringPrintf("(fdevent %" PRIu64 ": fd %d %s)", fde.id, fde.fd.get(),
                                        state.c_str());
 }
 
@@ -65,15 +55,12 @@ fdevent* fdevent_context::Create(unique_fd fd, std::variant<fd_func, fd_func2> f
 
     int fd_num = fd.get();
 
-    auto [it, inserted] = this->installed_fdevents_.emplace(fd_num, fdevent{});
-    CHECK(inserted);
-
-    fdevent* fde = &it->second;
+    CHECK(!this->installed_fdevents_.contains(fd_num));
+    fdevent* fde = &this->installed_fdevents_[fd_num];
     fde->id = fdevent_id_++;
     fde->state = 0;
     fde->fd = std::move(fd);
-    fde->func = func;
-    fde->arg = arg;
+    fde->callback.set(func, arg);
     if (!set_file_block_mode(fde->fd, false)) {
         // Here is not proper to handle the error. If it fails here, some error is
         // likely to be detected by poll(), then we can let the callback function
@@ -81,7 +68,6 @@ fdevent* fdevent_context::Create(unique_fd fd, std::variant<fd_func, fd_func2> f
         LOG(ERROR) << "failed to set non-blocking mode for fd " << fde->fd.get();
     }
 
-    this->fdevent_set_.insert(fde);
     this->Register(fde);
     return fde;
 }
@@ -98,8 +84,6 @@ unique_fd fdevent_context::Destroy(fdevent* fde) {
     unique_fd fd = std::move(fde->fd);
 
     auto erased = this->installed_fdevents_.erase(fd.get());
-    CHECK_EQ(1UL, erased);
-    erased = this->fdevent_set_.erase(fde);
     CHECK_EQ(1UL, erased);
 
     return fd;
@@ -141,7 +125,8 @@ std::optional<std::chrono::milliseconds> fdevent_context::CalculatePollDuration(
             if (!result) {
                 result = time_left;
             } else {
-                result = std::min(*result, time_left);
+                const std::chrono::milliseconds shortest = *result;
+                if (time_left < shortest) result = time_left;
             }
         }
     }
@@ -149,32 +134,46 @@ std::optional<std::chrono::milliseconds> fdevent_context::CalculatePollDuration(
     return result;
 }
 
+bool fdevent_context::Invoke(const fdevent_event& event) {
+    auto it = this->installed_fdevents_.find(event.fd);
+    if (it == this->installed_fdevents_.end() || it->second.id != event.id) {
+        return false;
+    }
+    it->second.callback.call(&it->second, event.fd, event.events);
+    return true;
+}
+
 void fdevent_context::HandleEvents(const std::vector<fdevent_event>& events) {
     for (const auto& event : events) {
         // Verify the fde is still installed before invoking it.  It could have been unregistered
         // and destroyed inside an earlier event handler.
-        if (this->fdevent_set_.contains(event.fde)) {
-            invoke_fde(event.fde, event.events);
+        if (Invoke(event)) {
             break;
         }
     }
     FlushRunQueue();
 }
 
+void RunQueue::push(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->queue.push_back(std::move(fn));
+}
+
+std::optional<std::function<void()>> RunQueue::pop() {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->queue.empty()) {
+        return std::nullopt;
+    }
+    std::function<void()> fn = std::move(state_->queue.front());
+    state_->queue.pop_front();
+    return fn;
+}
+
 void fdevent_context::FlushRunQueue() {
     // We need to be careful around reentrancy here, since a function we call can queue up another
     // function.
-    while (true) {
-        std::function<void()> fn;
-        {
-            std::lock_guard<std::mutex> lock(this->run_queue_mutex_);
-            if (this->run_queue_.empty()) {
-                break;
-            }
-            fn = std::move(this->run_queue_.front());
-            this->run_queue_.pop_front();
-        }
-        fn();
+    while (std::optional<std::function<void()>> fn = run_queue_.pop()) {
+        (*fn)();
     }
 }
 
@@ -185,11 +184,7 @@ void fdevent_context::CheckLooperThread() const {
 }
 
 void fdevent_context::Run(std::function<void()> fn) {
-    {
-        std::lock_guard<std::mutex> lock(run_queue_mutex_);
-        run_queue_.push_back(std::move(fn));
-    }
-
+    run_queue_.push(std::move(fn));
     Interrupt();
 }
 
@@ -206,21 +201,25 @@ static std::unique_ptr<fdevent_context> fdevent_create_context() {
 #endif
 }
 
-static auto& g_ambient_fdevent_context() {
-    static auto context = fdevent_create_context().release();
-    return context;
+// The one global context. Never freed, except by fdevent_reset in tests.
+class __unsafe AmbientContext {
+  public:
+    __unsafe static std::unique_ptr<fdevent_context>& get() {
+        static auto& context = *new std::unique_ptr<fdevent_context>(fdevent_create_context());
+        return context;
+    }
+};
+
+UncheckedPtr<fdevent_context> fdevent_get_ambient() {
+    return AmbientContext::get().get();
 }
 
-fdevent_context* fdevent_get_ambient() {
-    return g_ambient_fdevent_context();
-}
-
-fdevent* fdevent_create(int fd, fd_func func, void* arg) {
+UncheckedPtr<fdevent> fdevent_create(int fd, fd_func func, void* arg) {
     unique_fd ufd(fd);
     return fdevent_get_ambient()->Create(std::move(ufd), func, arg);
 }
 
-fdevent* fdevent_create(int fd, fd_func2 func, void* arg) {
+UncheckedPtr<fdevent> fdevent_create(int fd, fd_func2 func, void* arg) {
     unique_fd ufd(fd);
     return fdevent_get_ambient()->Create(std::move(ufd), func, arg);
 }
@@ -266,6 +265,5 @@ size_t fdevent_installed_count() {
 }
 
 void fdevent_reset() {
-    auto old = std::exchange(g_ambient_fdevent_context(), fdevent_create_context().release());
-    delete old;
+    AmbientContext::get() = fdevent_create_context();
 }

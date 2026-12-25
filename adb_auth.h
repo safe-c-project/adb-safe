@@ -21,9 +21,12 @@
 
 #include <deque>
 #include <memory>
+#include <span>
 
 #include <openssl/rsa.h>
 #include <openssl/stack.h>
+
+#include "safe_cxx.h"
 
 /* AUTH packets first argument */
 /* Request */
@@ -36,15 +39,16 @@
 
 void adb_auth_init();
 
-int adb_auth_keygen(const char* filename);
-int adb_auth_pubkey(const char* filename);
+int adb_auth_keygen(const std::string& filename);
+int adb_auth_pubkey(const std::string& filename);
 std::string adb_auth_get_userkey();
-bssl::UniquePtr<EVP_PKEY> adb_auth_get_user_privkey();
+__unsafe bssl::UniquePtr<EVP_PKEY> adb_auth_get_user_privkey();
 std::deque<std::shared_ptr<RSA>> adb_auth_get_private_keys();
 
-void send_auth_response(const char* token, size_t token_size, atransport* t);
+void send_auth_response(std::span<const char> token, atransport* t);
 
-int adb_tls_set_certificate(SSL* ssl);
+// Trusted: a callback for boringssl, and all calls into it.
+__unsafe int adb_tls_set_certificate(SSL* ssl);
 void adb_auth_tls_handshake(atransport* t);
 
 // Return the location where the host stores its keys

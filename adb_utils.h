@@ -16,9 +16,14 @@
 
 #pragma once
 
+#include <errno.h>
+#include <sys/stat.h>
+
 #include <charconv>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -28,10 +33,11 @@
 
 #include "adb.h"
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 
-void close_stdin();
+__unsafe void close_stdin();
 
-bool getcwd(std::string* cwd);
+__unsafe bool getcwd(std::string* cwd);
 bool directory_exists(const std::string& path);
 
 // Return the user's home directory.
@@ -44,11 +50,32 @@ bool mkdirs(const std::string& path);
 
 std::string escape_arg(const std::string& s);
 
-std::string dump_hex(const void* ptr, size_t byte_count);
-std::string dump_header(const amessage* msg);
-std::string dump_packet(const char* name, const char* func, const apacket* p);
+std::string dump_hex(std::span<const char> data);
+__unsafe inline std::string dump_hex(const void* ptr, size_t byte_count) {
+    return dump_hex(std::span<const char>(static_cast<const char*>(ptr), byte_count));
+}
+std::string dump_header(const amessage& msg);
+inline std::string dump_header(const amessage* msg) {
+    return dump_header(*msg);
+}
+std::string dump_packet(std::string_view name, std::string_view func, const apacket& p);
 
-std::string perror_str(const char* msg);
+// strerror as a string of its own.
+__unsafe std::string errno_str(int error);
+inline std::string errno_str() {
+    return errno_str(errno);
+}
+std::string perror_str(std::string_view msg);
+
+// getenv, copied. Trusted: |name| is a C string, and nothing in adb changes the environment of a
+// running server from another thread.
+__unsafe std::optional<std::string> get_env(const char* name);
+
+// stat(2), or nullopt with errno set.
+__unsafe std::optional<struct stat> stat_path(const std::string& path);
+
+// android::base::ParseInt, or nullopt.
+__unsafe std::optional<int> parse_int(const std::string& s);
 
 bool set_file_block_mode(borrowed_fd fd, bool block);
 
@@ -108,18 +135,20 @@ inline std::string_view StripTrailingNulls(std::string_view str) {
 }
 
 // Base-10 stroll on a string_view.
+// Trusted: from_chars takes a pointer range, here all of |str|, and returns a pointer into it.
 template <typename T>
-inline bool ParseUint(T* result, std::string_view str, std::string_view* remaining = nullptr) {
+__unsafe inline bool ParseUint(T* result, std::string_view str, std::string_view* remaining = nullptr) {
+    const char* const end = str.data() + str.size();
     T value;
-    const auto res = std::from_chars(str.begin(), str.end(), value);
+    const auto res = std::from_chars(str.data(), end, value);
     if (res.ec != std::errc{}) {
         return false;
     }
-    if (res.ptr != str.end() && !remaining) {
+    if (res.ptr != end && !remaining) {
         return false;
     }
     if (remaining) {
-        *remaining = std::string_view(res.ptr, str.end() - res.ptr);
+        *remaining = std::string_view(res.ptr, end - res.ptr);
     }
     *result = value;
     return true;

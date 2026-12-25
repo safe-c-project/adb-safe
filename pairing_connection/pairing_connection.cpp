@@ -18,41 +18,430 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#else
+#include <sys/socket.h>
+#endif
 
-#include <functional>
+#include <atomic>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 #include <adb/pairing/pairing_auth.h>
 #include <adb/tls/tls_connection.h>
-#include <android-base/endian.h>
 #include <android-base/logging.h>
-#include <android-base/macros.h>
 #include <android-base/unique_fd.h>
 
 #include "pairing.pb.h"
+#include "pairing_header.h"
+#include "safe_cxx.h"
+
+// A protobuf built with abseil (Homebrew's) includes absl/log/log.h from pairing.pb.h, and its
+// LOG replaces libbase's: this file's errors then go to absl's stderr sink instead of the adb log.
+#undef LOG
+#define LOG(severity) LOGGING_PREAMBLE(severity) && LOG_STREAM(severity)
 
 using namespace adb;
-using android::base::unique_fd;
 using TlsError = tls::TlsConnection::TlsError;
+namespace header = adb::pairing_header;
 
-const uint8_t kCurrentKeyHeaderVersion = 1;
-const uint8_t kMinSupportedKeyHeaderVersion = 1;
-const uint8_t kMaxSupportedKeyHeaderVersion = 1;
+namespace {
+
+using Bytes = std::vector<uint8_t>;
+
 const uint32_t kMaxPayloadSize = kMaxPeerInfoSize * 2;
+constexpr size_t kExportedKeySize = 64;
 
-struct PairingPacketHeader {
-    uint8_t version;   // PairingPacket version
-    uint8_t type;      // the type of packet (PairingPacket.Type)
-    uint32_t payload;  // Size of the payload in bytes
-} __attribute__((packed));
+/************ Trusted wrappers over C APIs, fds and raw buffers ****************/
 
-struct PairingAuthDeleter {
-    void operator()(PairingAuthCtx* p) { pairing_auth_destroy(p); }
-};  // PairingAuthDeleter
-using PairingAuthPtr = std::unique_ptr<PairingAuthCtx, PairingAuthDeleter>;
+__unsafe Bytes copy_bytes(const uint8_t* p, size_t n) {
+    return Bytes(p, p + n);
+}
+
+__unsafe Bytes peer_info_bytes(const PeerInfo& info) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&info);
+    return Bytes(p, p + sizeof(info));
+}
+
+__unsafe bool packet_type_valid(uint8_t type) {
+    return adb::proto::PairingPacket::Type_IsValid(type);
+}
+
+// The pairing socket. The ctx and its worker share it, so the number stays allocated until both
+// are done with it: the worker and its TLS connection use it, the ctx shuts it down to wake them.
+class Sock {
+  public:
+    __unsafe explicit Sock(int fd) : fd_(fd) {}
+    __unsafe ~Sock() { android::base::unique_fd close_it(fd_); }
+    Sock(const Sock&) = delete;
+    Sock& operator=(const Sock&) = delete;
+
+    int number() const { return fd_; }
+
+    // Wakes a thread blocked in read() or write() on it; close() does not on Linux.
+    __unsafe void Shutdown() const {
+#if defined(_WIN32)
+        ::shutdown(fd_, SD_BOTH);
+#else
+        ::shutdown(fd_, SHUT_RDWR);
+#endif
+    }
+
+  private:
+    int fd_ = -1;
+};
+
+// The result callback and its argument, kept as integers so the worker owns them outright.
+class Sink {
+  public:
+    __unsafe Sink(pairing_result_cb cb, void* opaque)
+        : cb_(reinterpret_cast<uintptr_t>(cb)), opaque_(reinterpret_cast<uintptr_t>(opaque)) {}
+
+    // |info| is a PeerInfo's bytes, or nothing on failure.
+    __unsafe void Notify(const std::optional<Bytes>& info, int fd) const {
+        auto cb = reinterpret_cast<pairing_result_cb>(cb_);
+        void* opaque = reinterpret_cast<void*>(opaque_);
+        if (!info) {
+            cb(nullptr, fd, opaque);
+            return;
+        }
+        CHECK_EQ(info->size(), sizeof(PeerInfo));
+        PeerInfo p;
+        ::memcpy(&p, info->data(), sizeof(p));
+        cb(&p, fd, opaque);
+    }
+
+  private:
+    uintptr_t cb_ = 0;
+    uintptr_t opaque_ = 0;
+};
+
+class __unsafe TlsChannel {
+  public:
+    __unsafe TlsChannel(bool server, Bytes cert, Bytes key, std::shared_ptr<const Sock> sock)
+        : sock_(std::move(sock)),
+          tls_(tls::TlsConnection::Create(
+                  server ? tls::TlsConnection::Role::Server : tls::TlsConnection::Role::Client,
+                  std::string_view(reinterpret_cast<const char*>(cert.data()), cert.size()),
+                  std::string_view(reinterpret_cast<const char*>(key.data()), key.size()),
+                  android::base::borrowed_fd(sock_->number()))) {}
+
+    __unsafe bool ok() const { return tls_ != nullptr; }
+
+    __unsafe bool Handshake() const {
+        // Allow any peer certificate
+        tls_->SetCertVerifyCallback([](X509_STORE_CTX*) { return 1; });
+        // SSL doesn't seem to behave correctly with fdevents so just do a blocking
+        // read for the pairing data.
+        return tls_->DoHandshake() == TlsError::Success;
+    }
+
+    __unsafe Bytes ExportKeyingMaterial(size_t size) const {
+        return tls_->ExportKeyingMaterial(size);
+    }
+
+    __unsafe bool WriteFully(std::span<const uint8_t> data) const {
+        return tls_->WriteFully(
+                std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
+    }
+
+    // Empty on failure.
+    __unsafe Bytes ReadFully(size_t size) const { return tls_->ReadFully(size); }
+
+  private:
+    // Declared first: the TLS connection uses its number until it is destroyed.
+    std::shared_ptr<const Sock> sock_;
+    std::unique_ptr<tls::TlsConnection> tls_;
+};
+
+class __unsafe PairingAuth {
+  public:
+    __unsafe PairingAuth(bool server, Bytes pswd)
+        : auth_(server ? pairing_auth_server_new(pswd.data(), pswd.size())
+                       : pairing_auth_client_new(pswd.data(), pswd.size())) {}
+    __unsafe ~PairingAuth() { pairing_auth_destroy(auth_); }
+    PairingAuth(const PairingAuth&) = delete;
+    PairingAuth& operator=(const PairingAuth&) = delete;
+    PairingAuth(PairingAuth&&) = delete;
+    PairingAuth& operator=(PairingAuth&&) = delete;
+
+    __unsafe Bytes Spake2Msg() const {
+        Bytes msg(pairing_auth_msg_size(auth_));
+        pairing_auth_get_spake2_msg(auth_, msg.data());
+        return msg;
+    }
+
+    // |their_msg| must not be empty.
+    __unsafe bool InitCipher(const Bytes& their_msg) const {
+        return pairing_auth_init_cipher(auth_, their_msg.data(), their_msg.size());
+    }
+
+    __unsafe std::optional<Bytes> Encrypt(const Bytes& in) const {
+        Bytes out(pairing_auth_safe_encrypted_size(auth_, in.size()));
+        CHECK(!out.empty());
+        size_t outsize;
+        if (!pairing_auth_encrypt(auth_, in.data(), in.size(), out.data(), &outsize)) {
+            return std::nullopt;
+        }
+        out.resize(outsize);
+        return out;
+    }
+
+    // |in| must not be empty. 0 means the payload cannot be decrypted.
+    __unsafe size_t SafeDecryptedSize(const Bytes& in) const {
+        return pairing_auth_safe_decrypted_size(auth_, in.data(), in.size());
+    }
+
+    // |out_size| is SafeDecryptedSize(in), not 0: pairing_auth_decrypt writes that much.
+    __unsafe std::optional<Bytes> Decrypt(const Bytes& in, size_t out_size) const {
+        Bytes out(out_size);
+        size_t outsize;
+        if (!pairing_auth_decrypt(auth_, in.data(), in.size(), out.data(), &outsize)) {
+            return std::nullopt;
+        }
+        out.resize(outsize);
+        return out;
+    }
+
+  private:
+    PairingAuthCtx* auth_;
+};
+
+/************ The pairing protocol, run on the worker thread ****************/
+
+// Owns everything the worker uses; it is moved into the thread.
+class PairingWorker {
+  public:
+    PairingWorker(bool server, Bytes pswd, Bytes peer_info, Bytes cert, Bytes priv_key, Sink sink,
+                  int fd)
+        : server_(server),
+          pswd_(std::move(pswd)),
+          peer_info_(std::move(peer_info)),
+          cert_(std::move(cert)),
+          priv_key_(std::move(priv_key)),
+          sink_(sink),
+          sock_(std::make_shared<const Sock>(fd)) {}
+
+    const std::shared_ptr<const Sock>& socket() const { return sock_; }
+
+    void Run();
+
+  private:
+    bool server_ = false;
+    Bytes pswd_;
+    Bytes peer_info_;
+    Bytes cert_;
+    Bytes priv_key_;
+    Sink sink_;
+    std::shared_ptr<const Sock> sock_;
+};
+
+bool CheckHeaderType(adb::proto::PairingPacket::Type expected_type, uint8_t actual) {
+    uint8_t expected = static_cast<uint8_t>(expected_type);
+    if (actual != expected) {
+        LOG(ERROR) << "Unexpected header type (expected=" << static_cast<uint32_t>(expected)
+                   << " actual=" << static_cast<uint32_t>(actual) << ")";
+        return false;
+    }
+    return true;
+}
+
+header::Header CreateHeader(adb::proto::PairingPacket::Type type, uint32_t payload_size) {
+    header::Header h;
+    h.version = header::kCurrentVersion;
+    h.type = static_cast<uint8_t>(type);
+    h.payload = payload_size;
+    return h;
+}
+
+bool WriteHeader(const TlsChannel& tls, const header::Header& h, std::span<const uint8_t> payload) {
+    if (!tls.WriteFully(header::Encode(h)) || !tls.WriteFully(payload)) {
+        LOG(ERROR) << "Failed to write out PairingPacketHeader";
+        return false;
+    }
+    return true;
+}
+
+std::optional<header::Header> ReadHeader(const TlsChannel& tls) {
+    Bytes data = tls.ReadFully(header::kSize);
+    header::Header h;
+    switch (header::Parse(data, kMaxPayloadSize, packet_type_valid, h)) {
+        case header::Error::kNone:
+            return h;
+        case header::Error::kShort:
+            return std::nullopt;
+        case header::Error::kVersion:
+            LOG(ERROR) << "PairingPacketHeader version mismatch (us=" << header::kCurrentVersion
+                       << " them=" << h.version << ")";
+            return std::nullopt;
+        case header::Error::kType:
+            LOG(ERROR) << "Unknown PairingPacket type=" << static_cast<uint32_t>(data[1]);
+            return std::nullopt;
+        case header::Error::kPayload:
+            LOG(ERROR) << "header payload not within a safe payload size (size=" << h.payload
+                       << ")";
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+bool DoExchangeMsgs(const TlsChannel& tls, const PairingAuth& auth) {
+    Bytes msg = auth.Spake2Msg();
+    header::Header h =
+            CreateHeader(adb::proto::PairingPacket::SPAKE2_MSG, static_cast<uint32_t>(msg.size()));
+
+    // Write our SPAKE2 msg
+    if (!WriteHeader(tls, h, msg)) {
+        LOG(ERROR) << "Failed to write SPAKE2 msg.";
+        return false;
+    }
+
+    // Read the peer's SPAKE2 msg header
+    std::optional<header::Header> theirs = ReadHeader(tls);
+    if (!theirs) {
+        LOG(ERROR) << "Invalid PairingPacketHeader.";
+        return false;
+    }
+    if (!CheckHeaderType(adb::proto::PairingPacket::SPAKE2_MSG, theirs->type)) {
+        return false;
+    }
+
+    // Read the SPAKE2 msg payload and initialize the cipher for
+    // encrypting the PeerInfo and certificate.
+    Bytes their_msg = tls.ReadFully(theirs->payload);
+    if (their_msg.empty() || !auth.InitCipher(their_msg)) {
+        LOG(ERROR) << "Unable to initialize pairing cipher [their_msg.size=" << their_msg.size()
+                   << "]";
+        return false;
+    }
+
+    return true;
+}
+
+std::optional<Bytes> DoExchangePeerInfo(const TlsChannel& tls, const PairingAuth& auth,
+                                        const Bytes& peer_info) {
+    // Encrypt PeerInfo
+    std::optional<Bytes> outbuf = auth.Encrypt(peer_info);
+    if (!outbuf) {
+        LOG(ERROR) << "Failed to encrypt peer info";
+        return std::nullopt;
+    }
+
+    // Write out the packet header
+    header::Header out_header = CreateHeader(adb::proto::PairingPacket::PEER_INFO,
+                                             static_cast<uint32_t>(outbuf->size()));
+    if (!tls.WriteFully(header::Encode(out_header))) {
+        LOG(ERROR) << "Unable to write PairingPacketHeader";
+        return std::nullopt;
+    }
+
+    // Write out the encrypted payload
+    if (!tls.WriteFully(*outbuf)) {
+        LOG(ERROR) << "Unable to write encrypted peer info";
+        return std::nullopt;
+    }
+
+    // Read in the peer's packet header
+    std::optional<header::Header> theirs = ReadHeader(tls);
+    if (!theirs) {
+        LOG(ERROR) << "Invalid PairingPacketHeader.";
+        return std::nullopt;
+    }
+
+    if (!CheckHeaderType(adb::proto::PairingPacket::PEER_INFO, theirs->type)) {
+        return std::nullopt;
+    }
+
+    // Read in the encrypted peer certificate
+    Bytes buf = tls.ReadFully(theirs->payload);
+    if (buf.empty()) {
+        return std::nullopt;
+    }
+
+    // Try to decrypt the certificate
+    size_t decrypted_size = auth.SafeDecryptedSize(buf);
+    if (decrypted_size == 0) {
+        LOG(ERROR) << "Unsupported payload while decrypting peer info.";
+        return std::nullopt;
+    }
+
+    std::optional<Bytes> info = auth.Decrypt(buf, decrypted_size);
+    if (!info) {
+        LOG(ERROR) << "Failed to decrypt";
+        return std::nullopt;
+    }
+
+    // The decrypted message should contain the PeerInfo.
+    if (info->size() != sizeof(PeerInfo)) {
+        LOG(ERROR) << "Got size=" << info->size() << "PeerInfo.size=" << sizeof(PeerInfo);
+        return std::nullopt;
+    }
+
+    // Both users read PeerInfo.data as a C string (pairing_server.cpp's std::string(data),
+    // adb_wifi.cpp's device_guid), so one without a NUL would be read past its end.
+    bool has_nul = false;
+    for (size_t i = 1; i < info->size(); ++i) {
+        if ((*info)[i] == 0) {
+            has_nul = true;
+            break;
+        }
+    }
+    if (!has_nul) {
+        LOG(ERROR) << "PeerInfo data is not NUL-terminated";
+        return std::nullopt;
+    }
+
+    return info;
+}
+
+void PairingWorker::Run() {
+    // Setup the secure transport
+    int fd = sock_->number();
+    std::optional<Bytes> result;
+    {
+        TlsChannel tls(server_, cert_, priv_key_, sock_);
+        if (!tls.ok()) {
+            LOG(ERROR) << "Unable to start TlsConnection. Unable to pair fd=" << fd;
+            sink_.Notify(std::nullopt, fd);
+            return;
+        }
+        if (!tls.Handshake()) {
+            LOG(ERROR) << "Failed to handshake with the peer fd=" << fd;
+            sink_.Notify(std::nullopt, fd);
+            return;
+        }
+
+        // To ensure the connection is not stolen while we do the PAKE, append the
+        // exported key material from the tls connection to the password.
+        Bytes exported_key_material = tls.ExportKeyingMaterial(kExportedKeySize);
+        if (exported_key_material.empty()) {
+            LOG(ERROR) << "Failed to export key material";
+            sink_.Notify(std::nullopt, fd);
+            return;
+        }
+        for (uint8_t b : exported_key_material) {
+            pswd_.push_back(b);
+        }
+        PairingAuth auth(server_, pswd_);
+
+        if (!DoExchangeMsgs(tls, auth)) {
+            sink_.Notify(std::nullopt, fd);
+            return;
+        }
+        result = DoExchangePeerInfo(tls, auth, peer_info_);
+        sink_.Notify(result, fd);
+    }
+}
+
+}  // namespace
+
+/************ PairingConnectionCtx ****************/
 
 // PairingConnectionCtx encapsulates the protocol to authenticate two peers with
 // each other. This class will open the tcp sockets and handle the pairing
@@ -69,21 +458,21 @@ using PairingAuthPtr = std::unique_ptr<PairingAuthCtx, PairingAuthDeleter>;
 struct PairingConnectionCtx {
   public:
     using Data = std::vector<uint8_t>;
-    using ResultCallback = pairing_result_cb;
     enum class Role {
         Client,
         Server,
     };
 
-    explicit PairingConnectionCtx(Role role, const Data& pswd, const PeerInfo& peer_info,
+    explicit PairingConnectionCtx(Role role, const Data& pswd, const Data& peer_info,
                                   const Data& certificate, const Data& priv_key);
     virtual ~PairingConnectionCtx();
 
     // Starts the pairing connection on a separate thread.
     // Upon completion, if the pairing was successful,
-    // |cb| will be called with the peer information and certificate.
-    // Otherwise, |cb| will be called with empty data. |fd| should already
-    // be opened. PairingConnectionCtx will take ownership of the |fd|.
+    // |sink| will be called with the peer information and certificate.
+    // Otherwise, |sink| will be called with empty data. |fd| should already
+    // be opened. PairingConnectionCtx will take ownership of the |fd| if this
+    // returns true.
     //
     // Pairing is successful if both server/client uses the same non-empty
     // |pswd|, and they are able to exchange the information. |pswd| and
@@ -91,401 +480,112 @@ struct PairingConnectionCtx {
     // lifetime of this object.
     //
     // Returns true if the thread was successfully started, false otherwise.
-    bool Start(int fd, ResultCallback cb, void* opaque);
+    bool Start(int fd, Sink sink);
 
   private:
-    // Setup the tls connection.
-    bool SetupTlsConnection();
-
-    /************ PairingPacketHeader methods ****************/
-    // Tries to write out the header and payload.
-    bool WriteHeader(const PairingPacketHeader* header, std::string_view payload);
-    // Tries to parse incoming data into the |header|. Returns true if header
-    // is valid and header version is supported. |header| is filled on success.
-    // |header| may contain garbage if unsuccessful.
-    bool ReadHeader(PairingPacketHeader* header);
-    // Creates a PairingPacketHeader.
-    void CreateHeader(PairingPacketHeader* header, adb::proto::PairingPacket::Type type,
-                      uint32_t payload_size);
-    // Checks if actual matches expected.
-    bool CheckHeaderType(adb::proto::PairingPacket::Type expected, uint8_t actual);
-
-    /*********** State related methods **************/
-    // Handles the State::ExchangingMsgs state.
-    bool DoExchangeMsgs();
-    // Handles the State::ExchangingPeerInfo state.
-    bool DoExchangePeerInfo();
-
-    // The background task to do the pairing.
-    void StartWorker();
-
-    // Calls |cb_| and sets the state to Stopped.
-    void NotifyResult(const PeerInfo* p);
-
-    static PairingAuthPtr CreatePairingAuthPtr(Role role, const Data& pswd);
-
-    enum class State {
-        Ready,
-        ExchangingMsgs,
-        ExchangingPeerInfo,
-        Stopped,
-    };
-
-    std::atomic<State> state_{State::Ready};
-    Role role_;
+    Role role_ = Role::Client;
     Data pswd_;
-    PeerInfo peer_info_;
+    Data peer_info_;
     Data cert_;
     Data priv_key_;
 
-    // Peer's info
-    PeerInfo their_info_;
-
-    ResultCallback cb_;
-    void* opaque_ = nullptr;
-    std::unique_ptr<tls::TlsConnection> tls_;
-    PairingAuthPtr auth_;
-    unique_fd fd_;
-    std::thread thread_;
-    static constexpr size_t kExportedKeySize = 64;
+    std::atomic<bool> started_{false};
+    std::shared_ptr<const Sock> _Nullable sock_;
+    std::jthread thread_;
 };  // PairingConnectionCtx
 
-PairingConnectionCtx::PairingConnectionCtx(Role role, const Data& pswd, const PeerInfo& peer_info,
+PairingConnectionCtx::PairingConnectionCtx(Role role, const Data& pswd, const Data& peer_info,
                                            const Data& cert, const Data& priv_key)
     : role_(role), pswd_(pswd), peer_info_(peer_info), cert_(cert), priv_key_(priv_key) {
     CHECK(!pswd_.empty() && !cert_.empty() && !priv_key_.empty());
 }
 
 PairingConnectionCtx::~PairingConnectionCtx() {
-    // Force close the fd and wait for the worker thread to finish.
-    fd_.reset();
+    // Wake the worker with shutdown(), not close(): the worker and its TlsConnection keep using
+    // the fd number, which close() would free for the next accept() to reuse, and on Linux
+    // close() does not wake a thread blocked in read() on it. The fd closes when the last of
+    // sock_ and the worker's copy goes, after the join.
+    if (sock_) {
+        sock_->Shutdown();
+    }
     if (thread_.joinable()) {
         thread_.join();
     }
 }
 
-bool PairingConnectionCtx::SetupTlsConnection() {
-    tls_ = tls::TlsConnection::Create(
-            role_ == Role::Server ? tls::TlsConnection::Role::Server
-                                  : tls::TlsConnection::Role::Client,
-            std::string_view(reinterpret_cast<const char*>(cert_.data()), cert_.size()),
-            std::string_view(reinterpret_cast<const char*>(priv_key_.data()), priv_key_.size()),
-            fd_);
-
-    if (tls_ == nullptr) {
-        LOG(ERROR) << "Unable to start TlsConnection. Unable to pair fd=" << fd_.get();
-        return false;
-    }
-
-    // Allow any peer certificate
-    tls_->SetCertVerifyCallback([](X509_STORE_CTX*) { return 1; });
-
-    // SSL doesn't seem to behave correctly with fdevents so just do a blocking
-    // read for the pairing data.
-    if (tls_->DoHandshake() != TlsError::Success) {
-        LOG(ERROR) << "Failed to handshake with the peer fd=" << fd_.get();
-        return false;
-    }
-
-    // To ensure the connection is not stolen while we do the PAKE, append the
-    // exported key material from the tls connection to the password.
-    std::vector<uint8_t> exportedKeyMaterial = tls_->ExportKeyingMaterial(kExportedKeySize);
-    if (exportedKeyMaterial.empty()) {
-        LOG(ERROR) << "Failed to export key material";
-        return false;
-    }
-    pswd_.insert(pswd_.end(), std::make_move_iterator(exportedKeyMaterial.begin()),
-                 std::make_move_iterator(exportedKeyMaterial.end()));
-    auth_ = CreatePairingAuthPtr(role_, pswd_);
-
-    return true;
-}
-
-bool PairingConnectionCtx::WriteHeader(const PairingPacketHeader* header,
-                                       std::string_view payload) {
-    PairingPacketHeader network_header = *header;
-    network_header.payload = htonl(network_header.payload);
-    if (!tls_->WriteFully(std::string_view(reinterpret_cast<const char*>(&network_header),
-                                           sizeof(PairingPacketHeader))) ||
-        !tls_->WriteFully(payload)) {
-        LOG(ERROR) << "Failed to write out PairingPacketHeader";
-        state_ = State::Stopped;
-        return false;
-    }
-    return true;
-}
-
-bool PairingConnectionCtx::ReadHeader(PairingPacketHeader* header) {
-    auto data = tls_->ReadFully(sizeof(PairingPacketHeader));
-    if (data.empty()) {
-        return false;
-    }
-
-    uint8_t* p = data.data();
-    // First byte is always PairingPacketHeader version
-    header->version = *p;
-    ++p;
-    if (header->version < kMinSupportedKeyHeaderVersion ||
-        header->version > kMaxSupportedKeyHeaderVersion) {
-        LOG(ERROR) << "PairingPacketHeader version mismatch (us=" << kCurrentKeyHeaderVersion
-                   << " them=" << header->version << ")";
-        return false;
-    }
-    // Next byte is the PairingPacket::Type
-    if (!adb::proto::PairingPacket::Type_IsValid(*p)) {
-        LOG(ERROR) << "Unknown PairingPacket type=" << static_cast<uint32_t>(*p);
-        return false;
-    }
-    header->type = *p;
-    ++p;
-    // Last, the payload size
-    header->payload = ntohl(*(reinterpret_cast<uint32_t*>(p)));
-    if (header->payload == 0 || header->payload > kMaxPayloadSize) {
-        LOG(ERROR) << "header payload not within a safe payload size (size=" << header->payload
-                   << ")";
-        return false;
-    }
-
-    return true;
-}
-
-void PairingConnectionCtx::CreateHeader(PairingPacketHeader* header,
-                                        adb::proto::PairingPacket::Type type,
-                                        uint32_t payload_size) {
-    header->version = kCurrentKeyHeaderVersion;
-    uint8_t type8 = static_cast<uint8_t>(static_cast<int>(type));
-    header->type = type8;
-    header->payload = payload_size;
-}
-
-bool PairingConnectionCtx::CheckHeaderType(adb::proto::PairingPacket::Type expected_type,
-                                           uint8_t actual) {
-    uint8_t expected = *reinterpret_cast<uint8_t*>(&expected_type);
-    if (actual != expected) {
-        LOG(ERROR) << "Unexpected header type (expected=" << static_cast<uint32_t>(expected)
-                   << " actual=" << static_cast<uint32_t>(actual) << ")";
-        return false;
-    }
-    return true;
-}
-
-void PairingConnectionCtx::NotifyResult(const PeerInfo* p) {
-    cb_(p, fd_.get(), opaque_);
-    state_ = State::Stopped;
-}
-
-bool PairingConnectionCtx::Start(int fd, ResultCallback cb, void* opaque) {
+bool PairingConnectionCtx::Start(int fd, Sink sink) {
     if (fd < 0) {
         return false;
     }
-    fd_.reset(fd);
 
-    State expected = State::Ready;
-    if (!state_.compare_exchange_strong(expected, State::ExchangingMsgs)) {
+    // Claim the one start before taking the fd: a second Start() must not close the fd a running
+    // worker uses, and on false the caller still owns |fd| (pairing_server.cpp closes it).
+    if (started_.exchange(true)) {
         return false;
     }
 
-    cb_ = cb;
-    opaque_ = opaque;
-
-    thread_ = std::thread([this] { StartWorker(); });
+    // Start() runs once, so the worker takes the inputs.
+    PairingWorker worker(role_ == Role::Server, std::move(pswd_), std::move(peer_info_),
+                         std::move(cert_), std::move(priv_key_), sink, fd);
+    sock_ = worker.socket();
+    thread_ = std::jthread([w = std::move(worker)]() mutable { w.Run(); });
     return true;
 }
 
-bool PairingConnectionCtx::DoExchangeMsgs() {
-    uint32_t payload = pairing_auth_msg_size(auth_.get());
-    std::vector<uint8_t> msg(payload);
-    pairing_auth_get_spake2_msg(auth_.get(), msg.data());
+/************ C API ****************/
 
-    PairingPacketHeader header;
-    CreateHeader(&header, adb::proto::PairingPacket::SPAKE2_MSG, payload);
-
-    // Write our SPAKE2 msg
-    if (!WriteHeader(&header,
-                     std::string_view(reinterpret_cast<const char*>(msg.data()), msg.size()))) {
-        LOG(ERROR) << "Failed to write SPAKE2 msg.";
-        return false;
-    }
-
-    // Read the peer's SPAKE2 msg header
-    if (!ReadHeader(&header)) {
-        LOG(ERROR) << "Invalid PairingPacketHeader.";
-        return false;
-    }
-    if (!CheckHeaderType(adb::proto::PairingPacket::SPAKE2_MSG, header.type)) {
-        return false;
-    }
-
-    // Read the SPAKE2 msg payload and initialize the cipher for
-    // encrypting the PeerInfo and certificate.
-    auto their_msg = tls_->ReadFully(header.payload);
-    if (their_msg.empty() ||
-        !pairing_auth_init_cipher(auth_.get(), their_msg.data(), their_msg.size())) {
-        LOG(ERROR) << "Unable to initialize pairing cipher [their_msg.size=" << their_msg.size()
-                   << "]";
-        return false;
-    }
-
-    return true;
+// The C entry points. A class only because an __unsafe free function may not return a fresh
+// pointer (PORT.md sockets finding 12).
+class __unsafe PairingCApi{
+    public : __unsafe static PairingConnectionCtx *
+    CreateConnection(PairingConnectionCtx::Role role, const uint8_t* pswd, size_t pswd_len,
+                     const PeerInfo* peer_info, const uint8_t* x509_cert_pem, size_t x509_size,
+                     const uint8_t* priv_key_pem, size_t priv_size){CHECK(pswd);
+CHECK_GT(pswd_len, 0U);
+CHECK(x509_cert_pem);
+CHECK_GT(x509_size, 0U);
+CHECK(priv_key_pem);
+CHECK_GT(priv_size, 0U);
+CHECK(peer_info);
+return new PairingConnectionCtx(role, copy_bytes(pswd, pswd_len), peer_info_bytes(*peer_info),
+                                copy_bytes(x509_cert_pem, x509_size),
+                                copy_bytes(priv_key_pem, priv_size));
 }
 
-bool PairingConnectionCtx::DoExchangePeerInfo() {
-    // Encrypt PeerInfo
-    std::vector<uint8_t> buf;
-    uint8_t* p = reinterpret_cast<uint8_t*>(&peer_info_);
-    buf.assign(p, p + sizeof(peer_info_));
-    std::vector<uint8_t> outbuf(pairing_auth_safe_encrypted_size(auth_.get(), buf.size()));
-    CHECK(!outbuf.empty());
-    size_t outsize;
-    if (!pairing_auth_encrypt(auth_.get(), buf.data(), buf.size(), outbuf.data(), &outsize)) {
-        LOG(ERROR) << "Failed to encrypt peer info";
-        return false;
-    }
-    outbuf.resize(outsize);
-
-    // Write out the packet header
-    PairingPacketHeader out_header;
-    out_header.version = kCurrentKeyHeaderVersion;
-    out_header.type = static_cast<uint8_t>(static_cast<int>(adb::proto::PairingPacket::PEER_INFO));
-    out_header.payload = htonl(outbuf.size());
-    if (!tls_->WriteFully(
-                std::string_view(reinterpret_cast<const char*>(&out_header), sizeof(out_header)))) {
-        LOG(ERROR) << "Unable to write PairingPacketHeader";
-        return false;
-    }
-
-    // Write out the encrypted payload
-    if (!tls_->WriteFully(
-                std::string_view(reinterpret_cast<const char*>(outbuf.data()), outbuf.size()))) {
-        LOG(ERROR) << "Unable to write encrypted peer info";
-        return false;
-    }
-
-    // Read in the peer's packet header
-    PairingPacketHeader header;
-    if (!ReadHeader(&header)) {
-        LOG(ERROR) << "Invalid PairingPacketHeader.";
-        return false;
-    }
-
-    if (!CheckHeaderType(adb::proto::PairingPacket::PEER_INFO, header.type)) {
-        return false;
-    }
-
-    // Read in the encrypted peer certificate
-    buf = tls_->ReadFully(header.payload);
-    if (buf.empty()) {
-        return false;
-    }
-
-    // Try to decrypt the certificate
-    outbuf.resize(pairing_auth_safe_decrypted_size(auth_.get(), buf.data(), buf.size()));
-    if (outbuf.empty()) {
-        LOG(ERROR) << "Unsupported payload while decrypting peer info.";
-        return false;
-    }
-
-    if (!pairing_auth_decrypt(auth_.get(), buf.data(), buf.size(), outbuf.data(), &outsize)) {
-        LOG(ERROR) << "Failed to decrypt";
-        return false;
-    }
-    outbuf.resize(outsize);
-
-    // The decrypted message should contain the PeerInfo.
-    if (outbuf.size() != sizeof(PeerInfo)) {
-        LOG(ERROR) << "Got size=" << outbuf.size() << "PeerInfo.size=" << sizeof(PeerInfo);
-        return false;
-    }
-
-    p = outbuf.data();
-    ::memcpy(&their_info_, p, sizeof(PeerInfo));
-    p += sizeof(PeerInfo);
-
-    return true;
+__unsafe static void Destroy(PairingConnectionCtx* ctx) {
+    CHECK(ctx);
+    delete ctx;
 }
 
-void PairingConnectionCtx::StartWorker() {
-    // Setup the secure transport
-    if (!SetupTlsConnection()) {
-        NotifyResult(nullptr);
-        return;
-    }
-
-    for (;;) {
-        switch (state_) {
-            case State::ExchangingMsgs:
-                if (!DoExchangeMsgs()) {
-                    NotifyResult(nullptr);
-                    return;
-                }
-                state_ = State::ExchangingPeerInfo;
-                break;
-            case State::ExchangingPeerInfo:
-                if (!DoExchangePeerInfo()) {
-                    NotifyResult(nullptr);
-                    return;
-                }
-                NotifyResult(&their_info_);
-                return;
-            case State::Ready:
-            case State::Stopped:
-                LOG(FATAL) << __func__ << ": Got invalid state";
-                return;
-        }
-    }
+__unsafe static bool Start(PairingConnectionCtx* ctx, int fd, pairing_result_cb cb, void* opaque) {
+    return ctx->Start(fd, Sink(cb, opaque));
 }
-
-// static
-PairingAuthPtr PairingConnectionCtx::CreatePairingAuthPtr(Role role, const Data& pswd) {
-    switch (role) {
-        case Role::Client:
-            return PairingAuthPtr(pairing_auth_client_new(pswd.data(), pswd.size()));
-            break;
-        case Role::Server:
-            return PairingAuthPtr(pairing_auth_server_new(pswd.data(), pswd.size()));
-            break;
-    }
 }
-
-static PairingConnectionCtx* CreateConnection(PairingConnectionCtx::Role role, const uint8_t* pswd,
-                                              size_t pswd_len, const PeerInfo* peer_info,
-                                              const uint8_t* x509_cert_pem, size_t x509_size,
-                                              const uint8_t* priv_key_pem, size_t priv_size) {
-    CHECK(pswd);
-    CHECK_GT(pswd_len, 0U);
-    CHECK(x509_cert_pem);
-    CHECK_GT(x509_size, 0U);
-    CHECK(priv_key_pem);
-    CHECK_GT(priv_size, 0U);
-    CHECK(peer_info);
-    std::vector<uint8_t> vec_pswd(pswd, pswd + pswd_len);
-    std::vector<uint8_t> vec_x509_cert(x509_cert_pem, x509_cert_pem + x509_size);
-    std::vector<uint8_t> vec_priv_key(priv_key_pem, priv_key_pem + priv_size);
-    return new PairingConnectionCtx(role, vec_pswd, *peer_info, vec_x509_cert, vec_priv_key);
-}
+;
 
 PairingConnectionCtx* pairing_connection_client_new(const uint8_t* pswd, size_t pswd_len,
                                                     const PeerInfo* peer_info,
                                                     const uint8_t* x509_cert_pem, size_t x509_size,
                                                     const uint8_t* priv_key_pem, size_t priv_size) {
-    return CreateConnection(PairingConnectionCtx::Role::Client, pswd, pswd_len, peer_info,
-                            x509_cert_pem, x509_size, priv_key_pem, priv_size);
+    return PairingCApi::CreateConnection(PairingConnectionCtx::Role::Client, pswd, pswd_len,
+                                         peer_info, x509_cert_pem, x509_size, priv_key_pem,
+                                         priv_size);
 }
 
 PairingConnectionCtx* pairing_connection_server_new(const uint8_t* pswd, size_t pswd_len,
                                                     const PeerInfo* peer_info,
                                                     const uint8_t* x509_cert_pem, size_t x509_size,
                                                     const uint8_t* priv_key_pem, size_t priv_size) {
-    return CreateConnection(PairingConnectionCtx::Role::Server, pswd, pswd_len, peer_info,
-                            x509_cert_pem, x509_size, priv_key_pem, priv_size);
+    return PairingCApi::CreateConnection(PairingConnectionCtx::Role::Server, pswd, pswd_len,
+                                         peer_info, x509_cert_pem, x509_size, priv_key_pem,
+                                         priv_size);
 }
 
 void pairing_connection_destroy(PairingConnectionCtx* ctx) {
-    CHECK(ctx);
-    delete ctx;
+    PairingCApi::Destroy(ctx);
 }
 
 bool pairing_connection_start(PairingConnectionCtx* ctx, int fd, pairing_result_cb cb,
                               void* opaque) {
-    return ctx->Start(fd, cb, opaque);
+    return PairingCApi::Start(ctx, fd, cb, opaque);
 }

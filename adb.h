@@ -26,29 +26,13 @@
 
 #include <android-base/macros.h>
 
+#include "adb_protocol.h"
 #include "adb_trace.h"
 #include "fdevent/fdevent.h"
+#include "safe_cxx.h"
 #include "socket.h"
 #include "types.h"
 
-constexpr size_t MAX_PAYLOAD_V1 = 4 * 1024;
-constexpr size_t MAX_PAYLOAD = 1024 * 1024;
-
-// When delayed acks are supported, the initial number of unacknowledged bytes we're willing to
-// receive on a socket before the other side should block.
-constexpr size_t INITIAL_DELAYED_ACK_BYTES = 32 * 1024 * 1024;
-
-constexpr size_t LINUX_MAX_SOCKET_SIZE = 4194304;
-
-#define A_SYNC 0x434e5953
-#define A_CNXN 0x4e584e43
-#define A_OPEN 0x4e45504f
-#define A_OKAY 0x59414b4f
-#define A_CLSE 0x45534c43
-#define A_WRTE 0x45545257
-#define A_AUTH 0x48545541
-#define A_STLS 0x534C5453
-std::string command_to_string(uint32_t cmd);
 
 // ADB protocol version.
 // Version revision:
@@ -82,8 +66,8 @@ uint32_t calculate_apacket_checksum(const apacket* packet);
 ** transport (e.g. remote sockets, listeners, etc...)
 */
 struct adisconnect {
-    void (*func)(void* opaque, atransport* t);
-    void* opaque;
+    void (*func)(void* opaque, atransport* t) = nullptr;
+    UncheckedPtr<void> opaque;
 };
 
 // A transport object models the connection to a remote device or emulator there
@@ -150,8 +134,9 @@ int adb_server_main(int is_daemon, const std::string& socket_spec, const char* o
 
 std::string getEmulatorSerialString(int console_port);
 #if ADB_HOST
-atransport* find_emulator_transport_by_adb_port(int adb_port);
-atransport* find_emulator_transport_by_console_port(int console_port);
+// Whether an emulator is registered with that port.
+bool emulator_on_adb_port(int adb_port);
+bool emulator_on_console_port(int console_port);
 #endif
 
 unique_fd service_to_fd(std::string_view name, atransport* transport);
@@ -173,9 +158,6 @@ unique_fd execute_abb_command(std::string_view command);
 #endif
 
 bool handle_forward_request(const char* service, atransport* transport, int reply_fd);
-bool handle_forward_request(const char* service,
-                            std::function<atransport*(std::string* error)> transport_acquirer,
-                            int reply_fd);
 
 /* packet allocator */
 apacket* get_apacket();
@@ -199,7 +181,11 @@ void put_apacket(apacket* p);
 #define ADB_DBC_CLASS 0xDC
 #define ADB_DBC_SUBCLASS 0x2
 
+#ifndef __SAFE_CXX__
 extern const char* adb_device_banner;
+#endif
+// adb_device_banner, copied: adbd sets it once, before it starts any thread.
+__unsafe std::string get_device_banner();
 
 #define CHUNK_SIZE (64 * 1024)
 

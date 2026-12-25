@@ -219,13 +219,13 @@ static off64_t CentralDirOffset(borrowed_fd fd, Size fileSize) {
     int32_t sigBuf = 0;
     off64_t eocdOffset = -1;
     off64_t maxEocdOffset = fileSize - kZipEocdRecMinSize;
-    int16_t commentLenBuf = 0;
+    uint16_t commentLenBuf = 0;
 
     // Search from the end of zip, backward to find beginning of EOCD
-    for (int16_t commentLen = 0; commentLen < fileSize; ++commentLen) {
+    for (int32_t commentLen = 0; commentLen <= UINT16_MAX && commentLen < fileSize; ++commentLen) {
         sigBuf = valueAt<int32_t>(fd, maxEocdOffset - commentLen);
         if (sigBuf == kZipEocdRecSig) {
-            commentLenBuf = valueAt<int16_t>(
+            commentLenBuf = valueAt<uint16_t>(
                     fd, maxEocdOffset - commentLen + kZipEocdCommentLengthFieldOffset);
             if (commentLenBuf == commentLen) {
                 eocdOffset = maxEocdOffset - commentLen;

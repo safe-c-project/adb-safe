@@ -16,16 +16,6 @@
 
 #include "types.h"
 
-IOVector& IOVector::operator=(IOVector&& move) noexcept {
-    chain_ = std::move(move.chain_);
-    chain_length_ = move.chain_length_;
-    begin_offset_ = move.begin_offset_;
-    start_index_ = move.start_index_;
-
-    move.clear();
-    return *this;
-}
-
 IOVector::block_type IOVector::clear() {
     chain_length_ = 0;
     begin_offset_ = 0;
@@ -93,14 +83,14 @@ IOVector IOVector::take_front(IOVector::size_type len) {
         // go away as a whole.
         if (begin_offset_ != 0 || len < chain_[start_index_].size() / 2) {
             // let's memcpy the data out
-            block_type block(chain_[start_index_].begin() + begin_offset_,
-                             chain_[start_index_].begin() + begin_offset_ + len);
-            res.append(std::move(block));
+            const std::span<const char> bytes = block_bytes(start_index_).first(len);
+            res.append(block_type(bytes.begin(), bytes.end()));
             begin_offset_ += len;
         } else {
             CHECK_EQ(begin_offset_, 0u);
             // move out the internal buffer out and copy only the tail of it back in
-            block_type block(chain_[start_index_].begin() + len, chain_[start_index_].end());
+            const std::span<const char> tail = block_bytes(start_index_).subspan(len);
+            block_type block(tail.begin(), tail.end());
             chain_length_ -= chain_[start_index_].size();
             chain_[start_index_].resize(len);
             res.append(std::move(chain_[start_index_]));
@@ -115,13 +105,10 @@ void IOVector::trim_front() {
     if ((begin_offset_ == 0 && start_index_ == 0) || chain_.empty()) {
         return;
     }
-    block_type& first_block = chain_[start_index_];
-    if (begin_offset_ == first_block.size()) {
+    if (begin_offset_ == chain_[start_index_].size()) {
         ++start_index_;
     } else {
-        memmove(first_block.data(), first_block.data() + begin_offset_,
-                first_block.size() - begin_offset_);
-        first_block.resize(first_block.size() - begin_offset_);
+        chain_[start_index_].drop_front(begin_offset_);
     }
     chain_length_ -= begin_offset_;
     begin_offset_ = 0;
@@ -130,6 +117,7 @@ void IOVector::trim_front() {
 
 void IOVector::trim_chain_front() {
     if (start_index_) {
+        CHECK_LE(start_index_, chain_.size());
         chain_.erase(chain_.begin(), chain_.begin() + start_index_);
         start_index_ = 0;
     }
@@ -164,41 +152,39 @@ IOVector::block_type IOVector::coalesce() && {
         auto res = std::move(chain_.back());
         chain_.pop_back();
         if (begin_offset_ != 0) {
-            memmove(res.data(), res.data() + begin_offset_, res.size() - begin_offset_);
-            res.resize(res.size() - begin_offset_);
+            res.drop_front(begin_offset_);
             begin_offset_ = 0;
         }
         return res;
     }
-    if (auto& firstBuffer = chain_[start_index_]; firstBuffer.capacity() >= size()) {
+    if (chain_[start_index_].capacity() >= size()) {
+        const size_t total = size();
         auto res = std::move(chain_[start_index_]);
-        auto size = res.size();
-        chain_length_ -= size;
-        if (begin_offset_ != 0) {
-            memmove(res.data(), res.data() + begin_offset_, res.size() - begin_offset_);
-            size -= begin_offset_;
-            begin_offset_ = 0;
-        }
+        chain_length_ -= res.size();
+        res.drop_front(begin_offset_);
+        begin_offset_ = 0;
+        size_t offset = res.size();
+        res.resize(total);
         for (auto i = start_index_ + 1; i < chain_.size(); ++i) {
-            memcpy(res.data() + size, chain_[i].data(), chain_[i].size());
-            size += chain_[i].size();
+            copy_to(res, offset, chain_[i].bytes());
+            offset += chain_[i].size();
         }
-        res.resize(size);
         ++start_index_;
         return res;
     }
-    return const_cast<const IOVector*>(this)->coalesce<>();
+    return std::as_const(*this).coalesce<>();
 }
 
-std::vector<adb_iovec> IOVector::iovecs() const {
-    std::vector<adb_iovec> result;
-    result.reserve(chain_.size() - start_index_);
-    iterate_blocks([&result](const char* data, size_t len) {
+// Trusted: the iovecs point into chain_, which does not change before writev returns.
+ssize_t IOVector::write_to(borrowed_fd fd) const {
+    std::vector<adb_iovec> iovs;
+    iovs.reserve(chain_.size());
+    for (size_t i = start_index_; size() != 0 && i < chain_.size(); ++i) {
+        const std::span<const char> bytes = block_bytes(i);
         adb_iovec iov;
-        iov.iov_base = const_cast<char*>(data);
-        iov.iov_len = len;
-        result.emplace_back(iov);
-    });
-
-    return result;
+        iov.iov_base = const_cast<char*>(bytes.data());
+        iov.iov_len = bytes.size();
+        iovs.push_back(iov);
+    }
+    return adb_writev(fd, iovs.data(), iovs.size());
 }

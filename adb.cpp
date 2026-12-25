@@ -37,6 +37,10 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <array>
+#include <bit>
+#include <optional>
+#include <span>
 
 #include <android-base/errors.h>
 #include <android-base/file.h>
@@ -99,6 +103,174 @@ static void DecrementActiveConnections() {
 
 #endif
 
+// Packet payloads are Blocks: a heap buffer of exactly size() bytes, not NUL-terminated.
+// Checked code cannot form a view of it, so these adapters do, with the length.
+__unsafe static std::string_view payload_view(
+        const apacket::payload_type& payload [[clang::lifetimebound]]) {
+    return std::string_view(payload.data(), payload.size());
+}
+
+// Out-parameter APIs, returning their results instead. The one returning a transport pointer
+// is a static member of a trusted class (sockets finding 12). The checker takes its result
+// to borrow error too (G3), so callers do not write error while they use the transport.
+class __unsafe TransportLookup {
+  public:
+    __unsafe static atransport* acquire(TransportType type, const char* serial,
+                                        TransportId transport_id, std::string& error,
+                                        bool accept_any_state = false) {
+        return acquire_one_transport(type, serial, transport_id, nullptr, &error,
+                                     accept_any_state);
+    }
+};
+
+#if ADB_HOST
+__unsafe static bool attach_transport(atransport* t, std::string& error) {
+    return t->Attach(&error);
+}
+
+__unsafe static bool detach_transport(atransport* t, std::string& error) {
+    return t->Detach(&error);
+}
+
+__unsafe static bool parse_net_address(const std::string& address, std::string& host, int& port,
+                                       std::string& serial, std::string& error) {
+    return android::base::ParseNetAddress(address, &host, &port, &serial, &error);
+}
+
+#endif  // ADB_HOST
+
+struct ListenerResult {
+    InstallStatus status = INSTALL_STATUS_INTERNAL_ERROR;
+    int resolved_tcp_port = 0;
+};
+
+__unsafe static ListenerResult install_forward_listener(const std::string& local,
+                                                        const std::string& remote,
+                                                        atransport* transport, int flags,
+                                                        std::string& error) {
+    int resolved_tcp_port = 0;
+    InstallStatus r =
+            install_listener(local, remote.c_str(), transport, flags, &resolved_tcp_port, &error);
+    return {r, resolved_tcp_port};
+}
+
+#if ADB_HOST
+__unsafe static std::optional<std::string> read_fd_to_string(int fd) {
+    std::string content;
+    if (!android::base::ReadFdToString(fd, &content)) return std::nullopt;
+    return content;
+}
+
+__unsafe static bool make_pipe(unique_fd& read_end, unique_fd& write_end) {
+    return Pipe(&read_end, &write_end);
+}
+
+__unsafe static int read_into(int fd, std::span<char> buf) {
+    return adb_read(fd, buf.data(), buf.size());
+}
+
+__unsafe static bool write_bytes(int fd, std::span<const char> buf) {
+    return WriteFdExactly(fd, buf.data(), buf.size());
+}
+
+// fork + execv of the server; in the child, closes read_end, clears O_CLOEXEC on keep_fd and
+// never returns. argv is built here because execv takes a NULL-terminated char* array.
+__unsafe static pid_t fork_exec(const std::string& path, const std::vector<std::string>& args,
+                                unique_fd& read_end, int keep_fd) {
+    std::vector<const char*> child_argv;
+    for (const std::string& arg : args) child_argv.push_back(arg.c_str());
+    child_argv.push_back(nullptr);
+
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+
+    // child side of the fork
+    read_end.reset();
+
+    // android::base::Pipe unconditionally opens the pipe with O_CLOEXEC.
+    // Undo this manually.
+    fcntl(keep_fd, F_SETFD, 0);
+
+    int result = execv(path.c_str(), const_cast<char* const*>(child_argv.data()));
+    // this should not return
+    fprintf(stderr, "adb: execl returned %d: %s\n", result, strerror(errno));
+    _exit(127);
+}
+
+// connect_emulator can block for 10 s, so it runs off the looper on a detached thread; it
+// takes only the port by value.
+__unsafe static void connect_emulator_in_background(unsigned int port) {
+    std::thread([=] { connect_emulator(port); }).detach();
+}
+
+// close_devices takes a std::function; the predicate writes the reply into a local, and
+// close_devices calls it synchronously and drops it before returning.
+__unsafe static std::string reconnect_offline_devices() {
+    std::string response;
+    close_devices(
+            [&response](const atransport* transport) {
+                if (!ConnectionStateIsOnline(transport->GetConnectionState())) {
+                    response += "reconnecting " + transport->serial_name() + "\n";
+                    return true;
+                }
+                return false;
+            },
+            true);
+    return response;
+}
+
+// Set once from ADB_REJECT_KILL_SERVER in adb_server_main (client/main.cpp) before the
+// looper runs, read on the looper. A mutable static, so it lives behind this accessor.
+__unsafe static bool reject_kill_server_flag(std::optional<bool> set = std::nullopt) {
+    static bool g_reject_kill_server = false;
+    if (set) g_reject_kill_server = *set;
+    return g_reject_kill_server;
+}
+#endif
+
+// Calls through asocket's C function pointers.
+__unsafe static void socket_ready(asocket* s) {
+    s->ready(s);
+}
+
+__unsafe static void socket_close(asocket* s) {
+    s->close(s);
+}
+
+__unsafe static void socket_enqueue(asocket* s, apacket::payload_type data) {
+    s->enqueue(s, std::move(data));
+}
+
+// adb_utils.h's ParseUint writes through a pointer; this returns the value instead.
+template <typename T>
+__unsafe static std::optional<T> parse_uint(std::string_view s) {
+    T value;
+    if (!ParseUint(&value, s)) return std::nullopt;
+    return value;
+}
+
+// libc and C-string APIs, each with its arguments in owned or sized form.
+__unsafe static bool path_exists(const std::string& path) {
+    return access(path.c_str(), F_OK) == 0;
+}
+
+__unsafe static std::optional<std::string> env_value(const std::string& name) {
+    const char* v = getenv(name.c_str());
+    if (v == nullptr) return std::nullopt;
+    return std::string(v);
+}
+
+__unsafe static std::string_view c_string_view(const char* s [[clang::lifetimebound]]) {
+    return std::string_view(s);
+}
+
+// exit(0), not _Exit: kill-server relies on atexit handlers and stdio flushing.
+__unsafe static void exit_for_kill_server() {
+    exit(0);
+}
+
+__unsafe static std::string build_number() { return android::build::GetBuildNumber(); }
+
 std::string adb_version() {
     // Don't change the format of this --- it's parsed by ddmlib.
     return android::base::StringPrintf(
@@ -107,7 +279,7 @@ std::string adb_version() {
             "Installed as %s\n"
             "Running on %s\n",
             ADB_VERSION_MAJOR, ADB_VERSION_MINOR, ADB_SERVER_VERSION, PLATFORM_TOOLS_VERSION,
-            android::build::GetBuildNumber().c_str(), android::base::GetExecutablePath().c_str(),
+            build_number().c_str(), android::base::GetExecutablePath().c_str(),
             GetOSVersion().c_str());
 }
 
@@ -173,19 +345,31 @@ std::string to_string(ConnectionState state) {
     }
 }
 
-apacket* get_apacket() {
-    apacket* p = new apacket();
-    if (p == nullptr) {
-        LOG(FATAL) << "failed to allocate an apacket";
+// apackets are handed around as raw pointers and freed by whoever consumes them (the
+// transport's write path, or handle_packet), so there is no owner type to give them.
+// get_apacket/put_apacket are declared in adb.h without __unsafe, so new/delete sit in this
+// trusted class (an __unsafe free function may not return a fresh pointer, sockets finding 12).
+class __unsafe PacketHeap {
+  public:
+    __unsafe static apacket* make() {
+        apacket* p = new apacket();
+        if (p == nullptr) {
+            LOG(FATAL) << "failed to allocate an apacket";
+        }
+
+        memset(&p->msg, 0, sizeof(p->msg));
+        return p;
     }
 
-    memset(&p->msg, 0, sizeof(p->msg));
-    return p;
+    __unsafe static void free(apacket* p) { delete p; }
+};
+
+apacket* get_apacket() {
+    return PacketHeap::make();
 }
 
-void put_apacket(apacket *p)
-{
-    delete p;
+void put_apacket(apacket* p) {
+    PacketHeap::free(p);
 }
 
 void handle_online(atransport *t)
@@ -274,9 +458,10 @@ void send_ready(unsigned local, unsigned remote, atransport* t, uint32_t ack_byt
     p->msg.arg0 = local;
     p->msg.arg1 = remote;
     if (t->SupportsDelayedAck()) {
-        p->msg.data_length = sizeof(ack_bytes);
-        p->payload.resize(sizeof(ack_bytes));
-        memcpy(p->payload.data(), &ack_bytes, sizeof(ack_bytes));
+        // Host byte order, as the memcpy this replaces wrote it.
+        auto bytes = std::bit_cast<std::array<char, sizeof(ack_bytes)>>(ack_bytes);
+        p->msg.data_length = bytes.size();
+        p->payload.assign(bytes);
     }
 
     send_packet(p, t);
@@ -312,7 +497,7 @@ std::string get_connection_string() {
         "features=%s", FeatureSetToString(supported_features()).c_str()));
 
     return android::base::StringPrintf(
-        "%s::%s", adb_device_banner,
+        "%s::%s", get_device_banner().c_str(),
         android::base::Join(connection_properties, ';').c_str());
 }
 
@@ -405,17 +590,18 @@ void parse_banner(const std::string& banner, atransport* t) {
     }
 }
 
-static void handle_new_connection(atransport* t, apacket* p) {
+// Takes the header by value and the banner as an owned string: handle_offline(t) is a call the
+// checker must assume may free the packet.
+static void handle_new_connection(atransport* t, const amessage msg, const std::string banner) {
     handle_offline(t);
 
-    t->update_version(p->msg.arg0, p->msg.arg1);
-    std::string banner(p->payload.begin(), p->payload.end());
+    t->update_version(msg.arg0, msg.arg1);
     parse_banner(banner, t);
 
 #if ADB_HOST
     handle_online(t);
 #else
-    ADB_LOG(Connection) << "received CNXN: version=" << p->msg.arg0 << ", maxdata = " << p->msg.arg1
+    ADB_LOG(Connection) << "received CNXN: version=" << msg.arg0 << ", maxdata = " << msg.arg1
                         << ", banner = '" << banner << "'";
 
     if (t->use_tls) {
@@ -433,17 +619,20 @@ static void handle_new_connection(atransport* t, apacket* p) {
 #endif
 }
 
+// The header is read once, by value: the calls below take t mutable, and the checker must assume
+// any of them may free p.
 void handle_packet(apacket* p, atransport* t) {
-    DLOG(PACKETS) << fmt::format("packet <-- {}{}{}{}", ((char*)(&(p->msg.command)))[0],
-                                 ((char*)(&(p->msg.command)))[1], ((char*)(&(p->msg.command)))[2],
-                                 ((char*)(&(p->msg.command)))[3]);
+    const amessage msg = p->msg;
+    // The command word's bytes in memory order, as the char casts this replaces printed them.
+    const auto command_chars = std::bit_cast<std::array<char, sizeof(msg.command)>>(msg.command);
+    DLOG(PACKETS) << "packet <-- " << std::string(command_chars.begin(), command_chars.end());
 
     print_packet("recv", p);
-    CHECK_EQ(p->payload.size(), p->msg.data_length);
+    CHECK_EQ(p->payload.size(), msg.data_length);
 
-    switch(p->msg.command){
+    switch(msg.command){
     case A_CNXN:  // CONNECT(version, maxdata, "system-id-string")
-        handle_new_connection(t, p);
+        handle_new_connection(t, msg, std::string(payload_view(p->payload)));
         break;
     case A_STLS:  // TLS(version, "")
         t->use_tls = true;
@@ -460,13 +649,13 @@ void handle_packet(apacket* p, atransport* t) {
         if (t->use_tls) {
             break;
         }
-        switch (p->msg.arg0) {
+        switch (msg.arg0) {
 #if ADB_HOST
             case ADB_AUTH_TOKEN:
                 if (t->GetConnectionState() != kCsAuthorizing) {
                     t->SetConnectionState(kCsAuthorizing);
                 }
-                send_auth_response(p->payload.data(), p->msg.data_length, t);
+                send_auth_response(payload_view(p->payload), t);
                 break;
 #else
             case ADB_AUTH_SIGNATURE: {
@@ -499,102 +688,108 @@ void handle_packet(apacket* p, atransport* t) {
 
     case A_OPEN: {
         /* OPEN(local-id, [send-buffer], "destination") */
-        if (!t->online || p->msg.arg0 == 0) {
+        if (!t->online || msg.arg0 == 0) {
             break;
         }
 
-        uint32_t send_bytes = static_cast<uint32_t>(p->msg.arg1);
+        uint32_t send_bytes = static_cast<uint32_t>(msg.arg1);
         if (t->SupportsDelayedAck() != static_cast<bool>(send_bytes)) {
             LOG(ERROR) << "unexpected value of A_OPEN arg1: " << send_bytes
                        << " (delayed acks = " << t->SupportsDelayedAck() << ")";
-            send_close(0, p->msg.arg0, t);
+            send_close(0, msg.arg0, t);
             break;
         }
-
-        std::string_view address(p->payload.begin(), p->payload.size());
 
         // Historically, we received service names as a char*, and stopped at the first NUL
         // byte. The client sent strings with null termination, which post-string_view, start
         // being interpreted as part of the string, unless we explicitly strip them.
-        address = StripTrailingNulls(address);
+        // An owned copy: the calls below may free p.
+        const std::string address_storage(StripTrailingNulls(payload_view(p->payload)));
+        std::string_view address = address_storage;
 #if ADB_HOST
         // The incoming address (from the payload) might be some other
         // target (e.g tcp:<ip>:8000), however we do not allow *any*
         // such requests - namely, those from (a potentially compromised)
         // adbd (reverse:forward: source) port transport.
-        if (!t->IsReverseConfigured(address.data())) {
+        // The whole address, not address.data() as a C string: the payload need not hold a
+        // NUL (strlen ran past the buffer) and is null when empty.
+        if (!t->IsReverseConfigured(std::string(address))) {
             LOG(FATAL) << __func__ << " disallowed connect to " << address << " from "
                        << t->serial_name();
         }
 #endif
         asocket* s = create_local_service_socket(address, t);
         if (s == nullptr) {
-            send_close(0, p->msg.arg0, t);
+            send_close(0, msg.arg0, t);
             break;
         }
 
-        s->peer = create_remote_socket(p->msg.arg0, t);
-        s->peer->peer = s;
+        connect_peers(s, create_remote_socket(msg.arg0, t));
+        const unsigned local_id = s->id;
+        const unsigned remote_id = s->peer->id;
 
         if (t->SupportsDelayedAck()) {
             DLOG(PACKETS) << "delayed ack available: send buffer = " << send_bytes;
             s->available_send_bytes = send_bytes;
 
             // TODO: Make this adjustable at connection time?
-            send_ready(s->id, s->peer->id, t, INITIAL_DELAYED_ACK_BYTES);
+            send_ready(local_id, remote_id, t, INITIAL_DELAYED_ACK_BYTES);
         } else {
             DLOG(PACKETS) << "delayed ack unavailable";
-            send_ready(s->id, s->peer->id, t, 0);
+            send_ready(local_id, remote_id, t, 0);
         }
 
-        s->ready(s);
+        socket_ready(s);
         break;
     }
 
     case A_OKAY: /* READY(local-id, remote-id, "") */
-        if (t->online && p->msg.arg0 != 0 && p->msg.arg1 != 0) {
-            asocket* s = find_local_socket(p->msg.arg1, 0);
+        if (t->online && msg.arg0 != 0 && msg.arg1 != 0) {
+            asocket* s = find_local_socket(msg.arg1, 0);
             if (s) {
                 std::optional<int32_t> acked_bytes;
-                if (p->payload.size() == sizeof(int32_t)) {
-                    int32_t value;
-                    memcpy(&value, p->payload.data(), sizeof(value));
+                const std::string_view payload = payload_view(p->payload);
+                if (payload.size() == sizeof(int32_t)) {
+                    std::array<char, sizeof(int32_t)> bytes{};
+                    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = payload[i];
+                    const int32_t value = std::bit_cast<int32_t>(bytes);
                     // acked_bytes can be negative!
                     //
                     // In the future, we can use this to preemptively supply backpressure, instead
                     // of waiting for the writer to hit its limit.
                     acked_bytes = value;
-                } else if (p->payload.size() != 0) {
-                    LOG(ERROR) << "invalid A_OKAY payload size: " << p->payload.size();
-                    return;
+                } else if (payload.size() != 0) {
+                    LOG(ERROR) << "invalid A_OKAY payload size: " << payload.size();
+                    // break, not return: the packet is freed after the switch.
+                    break;
                 }
 
-                if (s->peer == nullptr) {
+                if (s->peer.get() == nullptr) {
                     /* On first READY message, create the connection. */
-                    s->peer = create_remote_socket(p->msg.arg0, t);
+                    s->peer = create_remote_socket(msg.arg0, t);
                     s->peer->peer = s;
 
                     local_socket_ack(s, acked_bytes);
-                } else if (s->peer->id == p->msg.arg0) {
+                } else if (s->peer->id == msg.arg0) {
                     /* Other READY messages must use the same local-id */
                     local_socket_ack(s, acked_bytes);
                 } else {
                     DLOG(ADB) << android::base::StringPrintf(
                             "Invalid A_OKAY(%d,%d), expected A_OKAY(%d,%d) on transport %s",
-                            p->msg.arg0, p->msg.arg1, s->peer->id, p->msg.arg1, t->name.c_str());
+                            msg.arg0, msg.arg1, s->peer->id, msg.arg1, t->name.c_str());
                 }
             } else {
                 // When receiving A_OKAY from device for A_OPEN request, the host server may
                 // have closed the local socket because of client disconnection. Then we need
                 // to send A_CLSE back to device to close the service on device.
-                send_close(p->msg.arg1, p->msg.arg0, t);
+                send_close(msg.arg1, msg.arg0, t);
             }
         }
         break;
 
     case A_CLSE: /* CLOSE(local-id, remote-id, "") or CLOSE(0, remote-id, "") */
-        if (t->online && p->msg.arg1 != 0) {
-            asocket* s = find_local_socket(p->msg.arg1, p->msg.arg0);
+        if (t->online && msg.arg1 != 0) {
+            asocket* s = find_local_socket(msg.arg1, msg.arg0);
             if (s) {
                 /* According to protocol.txt, p->msg.arg0 might be 0 to indicate
                  * a failed OPEN only. However, due to a bug in previous ADB
@@ -606,28 +801,30 @@ void handle_packet(apacket* p, atransport* t) {
                  * other devices. To avoid this, only allow this if the local
                  * socket has a peer on the same transport.
                  */
-                if (p->msg.arg0 == 0 && s->peer && s->peer->transport != t) {
+                if (msg.arg0 == 0 && s->peer.get() && s->peer->transport.get() != t) {
                     DLOG(ADB) << android::base::StringPrintf(
                             "Invalid A_CLSE(0, %u) from transport %s, expected transport %s",
-                            p->msg.arg1, t->name.c_str(), s->peer->transport->name.c_str());
+                            msg.arg1, t->name.c_str(), s->peer->transport->name.c_str());
                 } else {
-                    s->close(s);
+                    socket_close(s);
                 }
             }
         }
         break;
 
     case A_WRTE: /* WRITE(local-id, remote-id, <data>) */
-        if (t->online && p->msg.arg0 != 0 && p->msg.arg1 != 0) {
-            asocket* s = find_local_socket(p->msg.arg1, p->msg.arg0);
+        if (t->online && msg.arg0 != 0 && msg.arg1 != 0) {
+            asocket* s = find_local_socket(msg.arg1, msg.arg0);
             if (s) {
-                s->enqueue(s, std::move(p->payload));
+                // exchange, not move: same result (a moved-from Block is empty), and the packet
+                // is not left with a moved-from member the checker cannot track.
+                socket_enqueue(s, std::exchange(p->payload, apacket::payload_type()));
             }
         }
         break;
 
     default:
-        printf("handle_packet: what is %08x?!\n", p->msg.command);
+        printf("handle_packet: what is %08x?!\n", msg.command);
     }
 
     put_apacket(p);
@@ -798,8 +995,9 @@ static void ReportServerStartupFailure(pid_t pid) {
 
     // Let's not show more than 128KiB of log...
     unix_lseek(fd, -128 * 1024, SEEK_END);
-    std::string content;
-    if (!android::base::ReadFdToString(fd, &content)) return;
+    std::optional<std::string> log = read_fd_to_string(fd);
+    if (!log) return;
+    const std::string& content = *log;
 
     std::string header = android::base::StringPrintf("--- adb starting (pid %d) ---", pid);
     std::vector<std::string> lines = android::base::Split(content, "\n");
@@ -809,7 +1007,7 @@ static void ReportServerStartupFailure(pid_t pid) {
 }
 
 bool is_one_device_mandatory() {
-    return access("/etc/adb/one_device_required", F_OK) == 0;
+    return path_exists("/etc/adb/one_device_required");
 }
 
 int launch_server(const std::string& socket_spec, const char* one_device) {
@@ -914,7 +1112,7 @@ int launch_server(const std::string& socket_spec, const char* one_device) {
     }
 
     std::vector<std::string> child_argv = {"adb", "-L", socket_spec};
-    if (gListenAll) {
+    if (listen_all()) {
         child_argv.push_back("-a");
     }
     child_argv.push_back("fork-server");
@@ -1061,7 +1259,7 @@ int launch_server(const std::string& socket_spec, const char* one_device) {
 #else /* !defined(_WIN32) */
     // set up a pipe so the child can tell us when it is ready.
     unique_fd pipe_read, pipe_write;
-    if (!Pipe(&pipe_read, &pipe_write)) {
+    if (!make_pipe(pipe_read, pipe_write)) {
         fprintf(stderr, "pipe failed in launch_server, errno: %d\n", errno);
         return -1;
     }
@@ -1070,46 +1268,36 @@ int launch_server(const std::string& socket_spec, const char* one_device) {
 
     std::string reply_fd = std::to_string(pipe_write.get());
     // child process arguments
-    std::vector<const char*> child_argv = {"adb", "-L", socket_spec.c_str()};
-    if (gListenAll) {
-        child_argv.push_back("-a");
+    std::vector<std::string> child_argv;
+    child_argv.push_back(std::string("adb"));
+    child_argv.push_back(std::string("-L"));
+    child_argv.push_back(socket_spec);
+    if (listen_all()) {
+        child_argv.push_back(std::string("-a"));
     }
-    child_argv.push_back("fork-server");
-    child_argv.push_back("server");
-    child_argv.push_back("--reply-fd");
-    child_argv.push_back(reply_fd.c_str());
+    child_argv.push_back(std::string("fork-server"));
+    child_argv.push_back(std::string("server"));
+    child_argv.push_back(std::string("--reply-fd"));
+    child_argv.push_back(reply_fd);
     if (one_device) {
-        child_argv.push_back("--one-device");
-        child_argv.push_back(one_device);
+        child_argv.push_back(std::string("--one-device"));
+        child_argv.push_back(std::string(c_string_view(one_device)));
     } else if (is_one_device_mandatory()) {
         fprintf(stderr,
                 "adb: cannot start server: --one-device option is required for this system in "
                 "order to start adb.\n");
         return -1;
     }
-    child_argv.push_back(nullptr);
 
-    pid_t pid = fork();
+    pid_t pid = fork_exec(path, child_argv, pipe_read, pipe_write.get());
     if (pid < 0) return -1;
 
-    if (pid == 0) {
-        // child side of the fork
-        pipe_read.reset();
-
-        // android::base::Pipe unconditionally opens the pipe with O_CLOEXEC.
-        // Undo this manually.
-        fcntl(pipe_write.get(), F_SETFD, 0);
-
-        int result = execv(path.c_str(), const_cast<char* const*>(child_argv.data()));
-        // this should not return
-        fprintf(stderr, "adb: execl returned %d: %s\n", result, strerror(errno));
-        _exit(127);
-    } else {
+    {
         // parent side of the fork
-        char temp[3] = {};
+        std::array<char, 3> temp = {};
         // wait for the "OK\n" message
         pipe_write.reset();
-        int ret = adb_read(pipe_read.get(), temp, 3);
+        int ret = read_into(pipe_read.get(), temp);
         int saved_errno = errno;
         pipe_read.reset();
         if (ret < 0) {
@@ -1126,16 +1314,66 @@ int launch_server(const std::string& socket_spec, const char* one_device) {
 }
 #endif /* ADB_HOST */
 
-bool handle_forward_request(const char* service, atransport* transport, int reply_fd) {
-    return handle_forward_request(service, [transport](std::string*) { return transport; },
-                                  reply_fd);
+// "forward:(norebind:)?local;remote" or "killforward:local", parsed.
+struct ForwardRequest {
+    bool kill_forward = false;
+    bool no_rebind = false;
+    // The service after the "forward:", "norebind:" or "killforward:" prefix.
+    std::string rest;
+    std::vector<std::string> pieces;
+    // false: the parameter format is wrong; the reply is "bad forward: " or "bad killforward: ".
+    bool well_formed = false;
+};
+
+// nullopt when the service is not a forward or killforward request.
+static std::optional<ForwardRequest> parse_forward_request(std::string_view service) {
+    if (!service.starts_with("forward:") && !service.starts_with("killforward:")) {
+        return std::nullopt;
+    }
+    std::optional<ForwardRequest> parsed(std::in_place);
+    ForwardRequest& req = *parsed;
+    if (service.starts_with("killforward:")) {
+        req.kill_forward = true;
+        service.remove_prefix(12);
+    } else {
+        service.remove_prefix(8);  // skip past "forward:"
+        if (service.starts_with("norebind:")) {
+            req.no_rebind = true;
+            service.remove_prefix(9);
+        }
+    }
+    req.rest = std::string(service);
+    req.pieces = android::base::Split(req.rest, ";");
+
+    if (req.kill_forward) {
+        // Check killforward: parameter format: '<local>'
+        req.well_formed = req.pieces.size() == 1 && !req.pieces[0].empty();
+    } else {
+        // Check forward: parameter format: '<local>;<remote>'
+        req.well_formed = req.pieces.size() == 2 && !req.pieces[0].empty() &&
+                          !req.pieces[1].empty() && req.pieces[1][0] != '*';
+    }
+    return parsed;
+}
+
+// The transport a forward request applies to, chosen only for forward/killforward: `fixed`
+// when the caller already has one (even null), else looked up by type, serial and id. This
+// replaces a std::function acquirer: a closure holding a mutable pointer is refused.
+static atransport* forward_transport(bool fixed, atransport* transport, TransportType type,
+                                     const char* serial, TransportId transport_id,
+                                     std::string& lookup_error) {
+    if (fixed) {
+        return transport;
+    }
+    return TransportLookup::acquire(type, serial, transport_id, lookup_error);
 }
 
 // Try to handle a network forwarding request.
-bool handle_forward_request(const char* service,
-                            std::function<atransport*(std::string* error)> transport_acquirer,
-                            int reply_fd) {
-    if (!strcmp(service, "list-forward")) {
+static bool handle_forward_request_impl(std::string_view service, bool fixed,
+                                        atransport* fixed_transport, TransportType type,
+                                        const char* serial, TransportId transport_id,
+                                        int reply_fd) {
+    if (service == "list-forward") {
         // Create the list of forward redirections.
         std::string listeners = format_listeners();
 #if ADB_HOST
@@ -1145,7 +1383,7 @@ bool handle_forward_request(const char* service,
         return true;
     }
 
-    if (!strcmp(service, "killforward-all")) {
+    if (service == "killforward-all") {
         remove_all_listeners();
 #if ADB_HOST
         /* On the host: 1st OKAY is connect, 2nd OKAY is status */
@@ -1155,56 +1393,42 @@ bool handle_forward_request(const char* service,
         return true;
     }
 
-    if (!strncmp(service, "forward:", 8) || !strncmp(service, "killforward:", 12)) {
+    if (std::optional<ForwardRequest> req = parse_forward_request(service)) {
         // killforward:local
         // forward:(norebind:)?local;remote
         std::string error;
-        atransport* transport = transport_acquirer(&error);
+        // The lookup's error. Before the port, the acquirer wrote it to a local of its own and
+        // the client got an empty FAIL message.
+        std::string lookup_error;
+        atransport* transport =
+                forward_transport(fixed, fixed_transport, type, serial, transport_id, lookup_error);
         if (!transport) {
-            SendFail(reply_fd, error);
+            SendFail(reply_fd, lookup_error);
             return true;
         }
 
-        bool kill_forward = false;
-        bool no_rebind = false;
-        if (android::base::StartsWith(service, "killforward:")) {
-            kill_forward = true;
-            service += 12;
-        } else {
-            service += 8;   // skip past "forward:"
-            if (android::base::StartsWith(service, "norebind:")) {
-                no_rebind = true;
-                service += 9;
-            }
+        const std::vector<std::string>& pieces = req->pieces;
+        if (!req->well_formed) {
+            SendFail(reply_fd, (req->kill_forward ? "bad killforward: " : "bad forward: ") +
+                                       req->rest);
+            return true;
         }
 
-        std::vector<std::string> pieces = android::base::Split(service, ";");
-
-        if (kill_forward) {
-            // Check killforward: parameter format: '<local>'
-            if (pieces.size() != 1 || pieces[0].empty()) {
-                SendFail(reply_fd, android::base::StringPrintf("bad killforward: %s", service));
-                return true;
-            }
-        } else {
-            // Check forward: parameter format: '<local>;<remote>'
-            if (pieces.size() != 2 || pieces[0].empty() || pieces[1].empty() || pieces[1][0] == '*') {
-                SendFail(reply_fd, android::base::StringPrintf("bad forward: %s", service));
-                return true;
-            }
-        }
-
+        // A copy: the call below writes it while transport is in use.
+        std::string install_error = error;
         InstallStatus r;
         int resolved_tcp_port = 0;
-        if (kill_forward) {
+        if (req->kill_forward) {
             r = remove_listener(pieces[0].c_str(), transport);
         } else {
             int flags = 0;
-            if (no_rebind) {
+            if (req->no_rebind) {
                 flags |= INSTALL_LISTENER_NO_REBIND;
             }
-            r = install_listener(pieces[0], pieces[1].c_str(), transport, flags, &resolved_tcp_port,
-                                 &error);
+            ListenerResult installed =
+                    install_forward_listener(pieces[0], pieces[1], transport, flags, install_error);
+            r = installed.status;
+            resolved_tcp_port = installed.resolved_tcp_port;
         }
         if (r == INSTALL_STATUS_OK) {
 #if ADB_HOST
@@ -1227,13 +1451,13 @@ bool handle_forward_request(const char* service,
           case INSTALL_STATUS_INTERNAL_ERROR: message = "internal error"; break;
           case INSTALL_STATUS_CANNOT_BIND:
             message = android::base::StringPrintf("cannot bind listener: %s",
-                                                  error.c_str());
+                                                  install_error.c_str());
             break;
           case INSTALL_STATUS_CANNOT_REBIND:
             message = android::base::StringPrintf("cannot rebind existing socket");
             break;
           case INSTALL_STATUS_LISTENER_NOT_FOUND:
-            message = android::base::StringPrintf("listener '%s' not found", service);
+            message = "listener '" + req->rest + "' not found";
             break;
         }
         SendFail(reply_fd, message);
@@ -1243,6 +1467,11 @@ bool handle_forward_request(const char* service,
     return false;
 }
 
+bool handle_forward_request(const char* service, atransport* transport, int reply_fd) {
+    return handle_forward_request_impl(c_string_view(service), true, transport, kTransportAny,
+                                       nullptr, 0, reply_fd);
+}
+
 #if ADB_HOST
 static int SendOkay(int fd, const std::string& s) {
     SendOkay(fd);
@@ -1250,20 +1479,73 @@ static int SendOkay(int fd, const std::string& s) {
     return 0;
 }
 
-static bool g_reject_kill_server = false;
 void adb_set_reject_kill_server(bool value) {
-    g_reject_kill_server = value;
+    reject_kill_server_flag(value);
 }
 
 bool is_usb_enabled() {
-    return !getenv("ADB_USB") || strcmp(getenv("ADB_USB"), "0") != 0;
+    std::optional<std::string> v = env_value("ADB_USB");
+    return !v || *v != "0";
+}
+
+// The transport the "transport*" and "tport:*" services select.
+struct TransportSelection {
+    TransportType type = kTransportAny;
+    // Set when the service names a serial; else the caller's serial stands.
+    std::optional<std::string> serial;
+    // Set by transport-id:; else the caller's id stands.
+    std::optional<TransportId> transport_id;
+    bool legacy = true;
+    bool bad_transport_id = false;
+};
+
+// For a service starting with "transport" or "tport:".
+static TransportSelection parse_transport_selection(std::string_view service) {
+    TransportSelection sel;
+    // New transport selection protocol:
+    // This is essentially identical to the previous version, except it returns the selected
+    // transport id to the caller as well.
+    if (service.starts_with("tport:")) {
+        service.remove_prefix(6);
+        sel.legacy = false;
+        if (service.starts_with("serial:")) {
+            service.remove_prefix(7);
+            sel.serial = std::string(service);
+        } else if (service == "usb") {
+            sel.type = kTransportUsb;
+        } else if (service == "local") {
+            sel.type = kTransportLocal;
+        } else if (service == "any") {
+            sel.type = kTransportAny;
+        }
+
+        // Selection by id is unimplemented, since you obviously already know the transport id
+        // you're connecting to.
+    } else {
+        if (service.starts_with("transport-id:")) {
+            service.remove_prefix(13);
+            sel.transport_id = parse_uint<TransportId>(service);
+            sel.bad_transport_id = !sel.transport_id;
+        } else if (service == "transport-usb") {
+            sel.type = kTransportUsb;
+        } else if (service == "transport-local") {
+            sel.type = kTransportLocal;
+        } else if (service == "transport-any") {
+            sel.type = kTransportAny;
+        } else if (service.starts_with("transport:")) {
+            service.remove_prefix(10);
+            sel.serial = std::string(service);
+        }
+    }
+    return sel;
 }
 
 static bool handle_mdns_request(std::string_view service, int reply_fd) {
 #if ADB_MDNS
-    if (!android::base::ConsumePrefix(&service, "mdns:")) {
+    if (!service.starts_with("mdns:")) {
         return false;
     }
+    service.remove_prefix(5);
 
     if (service == "check") {
         std::string check = mdns_check();
@@ -1280,11 +1562,59 @@ static bool handle_mdns_request(std::string_view service, int reply_fd) {
     return false;
 }
 
+// The checker treats the protobuf message as a class holding borrows (it holds pointers), and
+// SerializeToString writes through a std::string*.
+__unsafe static std::string server_status_string() {
+    adb::proto::AdbServerStatus status;
+
+    if (is_usb_enabled()) {
+        if (is_libusb_enabled()) {
+            status.set_usb_backend(adb::proto::AdbServerStatus::LIBUSB);
+        } else if (libadbusbconnection::is_enabled()) {
+            status.set_usb_backend(adb::proto::AdbServerStatus::LIBADBUSB);
+        } else {
+            status.set_usb_backend(adb::proto::AdbServerStatus::NATIVE);
+        }
+    } else {
+        status.set_usb_backend(adb::proto::AdbServerStatus::USB_DISABLED);
+    }
+    status.set_usb_backend_forced(getenv("ADB_LIBUSB") != nullptr);
+
+    if (mdns::is_enabled()) {
+        status.set_mdns_backend(adb::proto::AdbServerStatus::LIBADBMDNS);
+    } else {
+        status.set_mdns_backend(adb::proto::AdbServerStatus::MDNS_DISABLED);
+    }
+
+    status.set_version(std::string(PLATFORM_TOOLS_VERSION));
+    status.set_build(android::build::GetBuildNumber());
+    status.set_executable_absolute_path(android::base::GetExecutablePath());
+    status.set_log_absolute_path(GetLogFilePath());
+    status.set_os(GetOSVersion());
+    status.set_burst_mode(burst_mode_enabled());
+    status.set_trace_level(get_trace_setting());
+    status.set_mdns_enabled(mdns::is_enabled());
+    status.set_keystore_path(adb_auth_get_userkey_path());
+    status.set_known_hosts_path(GetKnownWifiHostsFile().KeyStorePath());
+
+    std::string server_status_string;
+    status.SerializeToString(&server_status_string);
+    return server_status_string;
+}
+
+// Clears s->transport and returns what it was. The transport is not part of the socket; the borrow the
+// checker sees is only stricter.
+__unsafe static atransport* take_transport(asocket* s ADB_LIFETIMEBOUND) {
+    atransport* t = s->transport.get();
+    s->transport = nullptr;
+    return t;
+}
+
 HostRequestResult handle_host_request(std::string_view service, TransportType type,
                                       const char* serial, TransportId transport_id, int reply_fd,
                                       asocket* s) {
     if (service == "kill") {
-        if (g_reject_kill_server) {
+        if (reject_kill_server_flag()) {
             LOG(WARNING) << "adb server ignoring kill-server";
             SendFail(reply_fd, "kill-server rejected by remote server");
         } else {
@@ -1295,7 +1625,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
             SendOkay(reply_fd);
 
             // Rely on process exit to close the socket for us.
-            exit(0);
+            exit_for_kill_server();
         }
     }
 
@@ -1303,56 +1633,25 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
 
     // Transport selection:
     if (service.starts_with("transport") || service.starts_with("tport:")) {
-        TransportType type = kTransportAny;
-
-        std::string serial_storage;
-        bool legacy = true;
-
-        // New transport selection protocol:
-        // This is essentially identical to the previous version, except it returns the selected
-        // transport id to the caller as well.
-        if (android::base::ConsumePrefix(&service, "tport:")) {
-            legacy = false;
-            if (android::base::ConsumePrefix(&service, "serial:")) {
-                serial_storage = service;
-                serial = serial_storage.c_str();
-            } else if (service == "usb") {
-                type = kTransportUsb;
-            } else if (service == "local") {
-                type = kTransportLocal;
-            } else if (service == "any") {
-                type = kTransportAny;
-            }
-
-            // Selection by id is unimplemented, since you obviously already know the transport id
-            // you're connecting to.
-        } else {
-            if (android::base::ConsumePrefix(&service, "transport-id:")) {
-                if (!ParseUint(&transport_id, service)) {
-                    SendFail(reply_fd, "invalid transport id");
-                    return HostRequestResult::Handled;
-                }
-            } else if (service == "transport-usb") {
-                type = kTransportUsb;
-            } else if (service == "transport-local") {
-                type = kTransportLocal;
-            } else if (service == "transport-any") {
-                type = kTransportAny;
-            } else if (android::base::ConsumePrefix(&service, "transport:")) {
-                serial_storage = service;
-                serial = serial_storage.c_str();
-            }
+        const TransportSelection sel = parse_transport_selection(service);
+        if (sel.bad_transport_id) {
+            SendFail(reply_fd, "invalid transport id");
+            return HostRequestResult::Handled;
         }
 
         std::string error;
-        atransport* t = acquire_one_transport(type, serial, transport_id, nullptr, &error);
+        atransport* t =
+                TransportLookup::acquire(sel.type, sel.serial ? sel.serial->c_str() : serial,
+                                         sel.transport_id.value_or(transport_id), error);
         if (t != nullptr) {
             s->transport = t;
             SendOkay(reply_fd);
 
-            if (!legacy) {
-                // Nothing we can do if this fails.
-                WriteFdExactly(reply_fd, &t->id, sizeof(t->id));
+            if (!sel.legacy) {
+                // Nothing we can do if this fails. The id's bytes in host order, as
+                // WriteFdExactly(&t->id, sizeof(t->id)) sent them.
+                const auto id_bytes = std::bit_cast<std::array<char, sizeof(t->id)>>(t->id);
+                write_bytes(reply_fd, id_bytes);
             }
 
             return HostRequestResult::SwitchedTransport;
@@ -1363,41 +1662,8 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     }
 
     if (service == "server-status") {
-        adb::proto::AdbServerStatus status;
-
-        if (is_usb_enabled()) {
-            if (is_libusb_enabled()) {
-                status.set_usb_backend(adb::proto::AdbServerStatus::LIBUSB);
-            } else if (libadbusbconnection::is_enabled()) {
-                status.set_usb_backend(adb::proto::AdbServerStatus::LIBADBUSB);
-            } else {
-                status.set_usb_backend(adb::proto::AdbServerStatus::NATIVE);
-            }
-        } else {
-            status.set_usb_backend(adb::proto::AdbServerStatus::USB_DISABLED);
-        }
-        status.set_usb_backend_forced(getenv("ADB_LIBUSB") != nullptr);
-
-        if (mdns::is_enabled()) {
-            status.set_mdns_backend(adb::proto::AdbServerStatus::LIBADBMDNS);
-        } else {
-            status.set_mdns_backend(adb::proto::AdbServerStatus::MDNS_DISABLED);
-        }
-
-        status.set_version(std::string(PLATFORM_TOOLS_VERSION));
-        status.set_build(android::build::GetBuildNumber());
-        status.set_executable_absolute_path(android::base::GetExecutablePath());
-        status.set_log_absolute_path(GetLogFilePath());
-        status.set_os(GetOSVersion());
-        status.set_burst_mode(burst_mode_enabled());
-        status.set_trace_level(get_trace_setting());
-        status.set_mdns_enabled(mdns::is_enabled());
-        status.set_keystore_path(adb_auth_get_userkey_path());
-        status.set_known_hosts_path(GetKnownWifiHostsFile().KeyStorePath());
-
-        std::string server_status_string;
-        status.SerializeToString(&server_status_string);
-        SendOkay(reply_fd, server_status_string);
+        const std::string status = server_status_string();
+        SendOkay(reply_fd, status);
         return HostRequestResult::Handled;
     }
 
@@ -1417,16 +1683,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     }
 
     if (service == "reconnect-offline") {
-        std::string response;
-        close_devices(
-                [&response](const atransport* transport) {
-                    if (!ConnectionStateIsOnline(transport->GetConnectionState())) {
-                        response += "reconnecting " + transport->serial_name() + "\n";
-                        return true;
-                    }
-                    return false;
-                },
-                true);
+        std::string response = reconnect_offline_devices();
         if (!response.empty()) {
             response.resize(response.size() - 1);
         }
@@ -1437,8 +1694,8 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     if (service == "features") {
         std::string error;
         atransport* t =
-                s->transport ? s->transport
-                             : acquire_one_transport(type, serial, transport_id, nullptr, &error);
+                s->transport.get() ? s->transport.get()
+                             : TransportLookup::acquire(type, serial, transport_id, error);
         if (t != nullptr) {
             SendOkay(reply_fd, FeatureSetToString(t->features()));
         } else {
@@ -1451,9 +1708,9 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
         FeatureSet features = supported_features();
         // Abuse features to report libusb status.
         if (is_libusb_enabled()) {
-            features.emplace_back(kFeatureLibusb);
+            features.push_back(std::string(c_string_view(kFeatureLibusb)));
         }
-        features.emplace_back(kFeaturePushSync);
+        features.push_back(std::string(c_string_view(kFeaturePushSync)));
         SendOkay(reply_fd, FeatureSetToString(features));
         return HostRequestResult::Handled;
     }
@@ -1481,7 +1738,7 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
         std::string error;
         if (address.starts_with("vsock:") || address.starts_with("localfilesystem:")) {
             serial = address;
-        } else if (!android::base::ParseNetAddress(address, &host, &port, &serial, &error)) {
+        } else if (!parse_net_address(address, host, port, serial, error)) {
             SendFail(reply_fd, android::base::StringPrintf("couldn't parse '%s': %s",
                                                            address.c_str(), error.c_str()));
             return HostRequestResult::Handled;
@@ -1506,8 +1763,8 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     if (service == "get-serialno") {
         std::string error;
         atransport* t =
-                s->transport ? s->transport
-                             : acquire_one_transport(type, serial, transport_id, nullptr, &error);
+                s->transport.get() ? s->transport.get()
+                             : TransportLookup::acquire(type, serial, transport_id, error);
         if (t) {
             SendOkay(reply_fd, !t->name.empty() ? t->name : "unknown");
         } else {
@@ -1518,8 +1775,8 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     if (service == "get-devpath") {
         std::string error;
         atransport* t =
-                s->transport ? s->transport
-                             : acquire_one_transport(type, serial, transport_id, nullptr, &error);
+                s->transport.get() ? s->transport.get()
+                             : TransportLookup::acquire(type, serial, transport_id, error);
         if (t) {
             SendOkay(reply_fd, !t->devpath.empty() ? t->devpath : "unknown");
         } else {
@@ -1530,8 +1787,8 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     if (service == "get-state") {
         std::string error;
         atransport* t =
-                s->transport ? s->transport
-                             : acquire_one_transport(type, serial, transport_id, nullptr, &error);
+                s->transport.get() ? s->transport.get()
+                             : TransportLookup::acquire(type, serial, transport_id, error);
         if (t) {
             SendOkay(reply_fd, to_string(t->GetConnectionState()));
         } else {
@@ -1541,15 +1798,16 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     }
 
     // Indicates a new emulator instance has started.
-    if (android::base::ConsumePrefix(&service, "emulator:")) {
-        unsigned int port;
-        if (!ParseUint(&port, service)) {
+    if (service.starts_with("emulator:")) {
+        service.remove_prefix(9);
+        std::optional<unsigned int> port = parse_uint<unsigned int>(service);
+        if (!port) {
           LOG(ERROR) << "received invalid port for emulator: " << service;
         } else {
             // We are running on the fdevent thread. Connect is a long operation which
             // can potentially block 10s until connection is established. We must run
             // it on another thread.
-            std::thread([=] { connect_emulator(port); }).detach();
+            connect_emulator_in_background(*port);
         }
 
         /* we don't even need to send a reply */
@@ -1558,9 +1816,9 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
 
     if (service == "reconnect") {
         std::string response;
-        atransport* t = s->transport ? s->transport
-                                     : acquire_one_transport(type, serial, transport_id, nullptr,
-                                                             &response, true);
+        atransport* t = s->transport.get() ? s->transport.get()
+                                     : TransportLookup::acquire(type, serial, transport_id,
+                                                               response, true);
         if (t != nullptr) {
             kick_transport(t, true);
             response = "reconnecting " + t->serial_name() + " [" +
@@ -1572,63 +1830,57 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
 
     if (service == "attach") {
         std::string error;
-        atransport* t = s->transport ? s->transport
-                                     : acquire_one_transport(type, serial, transport_id, nullptr,
-                                                             &error, true);
-        if (!t) {
-            SendFail(reply_fd, error);
-            return HostRequestResult::Handled;
-        }
-
-        attached_devices.RegisterAttach(t->serial_name());
-        if (t->Attach(&error)) {
-            SendOkay(reply_fd,
-                     android::base::StringPrintf("%s attached", t->serial_name().c_str()));
-        } else {
-            SendFail(reply_fd, error);
-        }
-        return HostRequestResult::Handled;
-    }
-
-    if (service == "detach") {
-        std::string error;
-        atransport* t = s->transport ? s->transport
-                                     : acquire_one_transport(type, serial, transport_id, nullptr,
-                                                             &error, true);
-        if (!t) {
-            SendFail(reply_fd, error);
-            return HostRequestResult::Handled;
-        }
-
         // HACK:
         // Detaching the transport will lead to all of its sockets being closed,
         // but we're handling one of those sockets right now!
         //
         // Mark the socket as not having a transport, knowing that it'll be cleaned up by the
         // function that called us.
-        s->transport = nullptr;
-
-        attached_devices.RegisterDetach(t->serial_name());
-        if (t->Detach(&error)) {
-            SendOkay(reply_fd,
-                     android::base::StringPrintf("%s detached", t->serial_name().c_str()));
-        } else {
+        atransport* t = s->transport.get()
+                                ? take_transport(s)
+                                : TransportLookup::acquire(type, serial, transport_id, error, true);
+        if (!t) {
             SendFail(reply_fd, error);
+            return HostRequestResult::Handled;
+        }
+
+        register_attached_device(t->serial_name());
+        std::string attach_error = error;
+        if (attach_transport(t, attach_error)) {
+            SendOkay(reply_fd,
+                     android::base::StringPrintf("%s attached", t->serial_name().c_str()));
+        } else {
+            SendFail(reply_fd, attach_error);
         }
         return HostRequestResult::Handled;
     }
 
-    // TODO: Switch handle_forward_request to string_view.
-    std::string service_str(service);
-    auto transport_acquirer = [=](std::string* error) {
-        if (s->transport) {
-            return s->transport;
-        } else {
-            std::string error;
-            return acquire_one_transport(type, serial, transport_id, nullptr, &error);
+    if (service == "detach") {
+        std::string error;
+        atransport* t = s->transport.get() ? s->transport.get()
+                                     : TransportLookup::acquire(type, serial, transport_id,
+                                                               error, true);
+        if (!t) {
+            SendFail(reply_fd, error);
+            return HostRequestResult::Handled;
         }
-    };
-    if (handle_forward_request(service_str.c_str(), transport_acquirer, reply_fd)) {
+
+        register_detached_device(t->serial_name());
+        std::string detach_error = error;
+        if (detach_transport(t, detach_error)) {
+            SendOkay(reply_fd,
+                     android::base::StringPrintf("%s detached", t->serial_name().c_str()));
+        } else {
+            SendFail(reply_fd, detach_error);
+        }
+        return HostRequestResult::Handled;
+    }
+
+    // The service went through a C string here, so it ends at its first NUL.
+    std::string service_str(service);
+    // s->transport is read here rather than when the acquirer ran; nothing in between changes it.
+    if (handle_forward_request_impl(c_string_view(service_str.c_str()), s->transport.get() != nullptr,
+                                    s->transport.get(), type, serial, transport_id, reply_fd)) {
         return HostRequestResult::Handled;
     }
 
@@ -1639,10 +1891,54 @@ HostRequestResult handle_host_request(std::string_view service, TransportType ty
     return HostRequestResult::Unhandled;
 }
 
-static auto& init_mutex = *new std::mutex();
-static auto& init_cv = *new std::condition_variable();
-static bool device_scan_complete = false;
-static bool transports_ready = false;
+// Shared across threads: the USB scan thread reports the scan done (client/usb_osx.cpp:554,
+// usb_linux.cpp:669, usb_libusb_hotplug.cpp:178), transport changes report from the looper
+// (transport.cpp update_transports), and adb_server_main waits.
+class InitState {
+  public:
+    // Wakes the waiter once the transports are ready and the scan is complete. The original
+    // notified just after unlocking; notifying under the lock wakes the same waiters.
+    void set_transports_ready(bool result) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        transports_ready_ = result;
+        if (transports_ready_ && device_scan_complete_) {
+            cv_.notify_all();
+        }
+    }
+
+    // Returns false if the scan was already complete.
+    bool mark_device_scan_complete() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (device_scan_complete_) {
+            return false;
+        }
+
+        device_scan_complete_ = true;
+        return true;
+    }
+
+    void wait_until_ready(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait_for(lock, timeout,
+                     [this]() { return device_scan_complete_ && transports_ready_; });
+    }
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool device_scan_complete_ = false;
+    bool transports_ready_ = false;
+};
+
+// Never destroyed, like the *new globals it replaces: USB threads may still report while the
+// process exits.
+class __unsafe InitStateHolder {
+  public:
+    __unsafe static InitState& get() {
+        static auto& state = *new InitState();
+        return state;
+    }
+};
 
 void update_transport_status() {
     bool result = iterate_transports([](const atransport* t) {
@@ -1652,34 +1948,19 @@ void update_transport_status() {
         return true;
     });
 
-    bool ready;
-    {
-        std::lock_guard<std::mutex> lock(init_mutex);
-        transports_ready = result;
-        ready = transports_ready && device_scan_complete;
-    }
-
-    if (ready) {
-        init_cv.notify_all();
-    }
+    InitStateHolder::get().set_transports_ready(result);
 }
 
 void adb_notify_device_scan_complete() {
-    {
-        std::lock_guard<std::mutex> lock(init_mutex);
-        if (device_scan_complete) {
-            return;
-        }
-
-        device_scan_complete = true;
+    if (!InitStateHolder::get().mark_device_scan_complete()) {
+        return;
     }
 
     update_transport_status();
 }
 
 void adb_wait_for_device_initialization() {
-    std::unique_lock<std::mutex> lock(init_mutex);
-    init_cv.wait_for(lock, 3s, []() { return device_scan_complete && transports_ready; });
+    InitStateHolder::get().wait_until_ready(3s);
 }
 
 #endif  // ADB_HOST

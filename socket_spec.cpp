@@ -16,10 +16,11 @@
 
 #include "socket_spec.h"
 
+#include <array>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include <android-base/parseint.h>
@@ -37,7 +38,6 @@
 
 using namespace std::string_literals;
 
-using android::base::ConsumePrefix;
 using android::base::StringPrintf;
 
 #if defined(__linux__)
@@ -61,79 +61,113 @@ using android::base::StringPrintf;
 #include "client/transport_mdns.h"
 #endif
 
-bool gListenAll = false;
-
-struct LocalSocketType {
-    int socket_namespace;
-    bool available;
+class __unsafe ListenAll {
+  public:
+    __unsafe static bool& get() {
+        static bool listen_all = false;
+        return listen_all;
+    }
 };
 
-static auto& kLocalSocketTypes = *new std::unordered_map<std::string, LocalSocketType>({
+bool listen_all() {
+    return ListenAll::get();
+}
+
+void set_listen_all(bool value) {
+    ListenAll::get() = value;
+}
+
+struct LocalSocketType {
+    std::string_view prefix;
+    int socket_namespace = 0;
+    bool available = false;
+
+    bool matches(std::string_view spec) const { return spec.starts_with(prefix); }
+    // The socket's name: what follows the prefix in |spec|.
+    std::string rest(std::string_view spec) const {
+        return std::string(spec.substr(prefix.size()));
+    }
+    std::string name() const { return std::string(prefix.substr(0, prefix.size() - 1)); }
+};
+
+static constexpr std::array<LocalSocketType, 4> kLocalSocketTypes = {{
 #if ADB_HOST
-    { "local", { ANDROID_SOCKET_NAMESPACE_FILESYSTEM, !ADB_WINDOWS } },
+        {"local:", ANDROID_SOCKET_NAMESPACE_FILESYSTEM, !ADB_WINDOWS},
 #else
-    { "local", { ANDROID_SOCKET_NAMESPACE_RESERVED, !ADB_WINDOWS } },
+        {"local:", ANDROID_SOCKET_NAMESPACE_RESERVED, !ADB_WINDOWS},
 #endif
 
-    { "localreserved", { ANDROID_SOCKET_NAMESPACE_RESERVED, !ADB_HOST } },
-    { "localabstract", { ANDROID_SOCKET_NAMESPACE_ABSTRACT, ADB_LINUX } },
-    { "localfilesystem", { ANDROID_SOCKET_NAMESPACE_FILESYSTEM, !ADB_WINDOWS } },
-});
+        {"localreserved:", ANDROID_SOCKET_NAMESPACE_RESERVED, !ADB_HOST},
+        {"localabstract:", ANDROID_SOCKET_NAMESPACE_ABSTRACT, ADB_LINUX},
+        {"localfilesystem:", ANDROID_SOCKET_NAMESPACE_FILESYSTEM, !ADB_WINDOWS},
+}};
 
-bool parse_tcp_socket_spec(std::string_view spec, std::string* hostname, int* port,
-                           std::string* canonical_address, std::string* error) {
+// Trusted: libbase returns its results through pointers.
+__unsafe static bool parse_net_address(const std::string& address, TcpSocketSpec& result,
+                                       std::string& error) {
+    return android::base::ParseNetAddress(address, &result.hostname, &result.port,
+                                          &result.canonical_address, &error);
+}
+
+std::optional<TcpSocketSpec> parse_tcp_socket_spec(std::string_view spec, std::string& error) {
     if (!spec.starts_with("tcp:")) {
-        *error = "specification is not tcp: ";
-        *error += spec;
-        return false;
+        error = "specification is not tcp: ";
+        error += spec;
+        return std::nullopt;
     }
 
-    std::string hostname_value;
-    int port_value;
-
-    std::string after_tcp{spec.substr(4)};
+    const std::string after_tcp(spec.substr(4));
     if (after_tcp.empty()) {
-        *error = "string after tcp specification is empty";
-        return false;
+        error = "string after tcp specification is empty";
+        return std::nullopt;
     }
+
+    std::optional<TcpSocketSpec> result(std::in_place);
 
     // If the spec is tcp:<port>, parse it ourselves.
     // Otherwise, delegate to android::base::ParseNetAddress.
-    if (android::base::ParseInt(&after_tcp[0], &port_value)) {
+    if (std::optional<int> port = parse_int(after_tcp)) {
         // Do the range checking ourselves, because ParseInt rejects 'tcp:65536' and 'tcp:foo:1234'
         // identically.
-        if (port_value < 0 || port_value > 65535) {
-            *error = StringPrintf("bad port number '%d'", port_value);
-            return false;
+        if (*port < 0 || *port > 65535) {
+            error = StringPrintf("bad port number '%d'", *port);
+            return std::nullopt;
         }
+        result->port = *port;
     } else {
-        port_value = DEFAULT_ADB_LOCAL_TRANSPORT_PORT;
+        result->port = DEFAULT_ADB_LOCAL_TRANSPORT_PORT;
 
         // FIXME: ParseNetAddress rejects port 0. This currently doesn't hurt, because listening
         //        on an address that isn't 'localhost' is unsupported.
-        if (!android::base::ParseNetAddress(after_tcp, &hostname_value, &port_value,
-                                            canonical_address, error)) {
-            return false;
+        if (!parse_net_address(after_tcp, *result, error)) {
+            return std::nullopt;
         }
     }
+    return result;
+}
 
-    if (hostname) {
-        *hostname = std::move(hostname_value);
+bool parse_tcp_socket_spec(std::string_view spec, std::string* ADB_NULLABLE hostname,
+                           int* ADB_NULLABLE port, std::string* ADB_NULLABLE canonical_address,
+                           std::string* error) {
+    std::optional<TcpSocketSpec> result = parse_tcp_socket_spec(spec, *error);
+    if (!result) return false;
+    if (hostname) *hostname = std::move(result->hostname);
+    if (port) *port = result->port;
+    // Left alone for a bare port, as ParseNetAddress was never asked.
+    if (canonical_address && !result->canonical_address.empty()) {
+        *canonical_address = std::move(result->canonical_address);
     }
-
-    if (port) {
-        *port = port_value;
-    }
-
     return true;
 }
 
 int get_host_socket_spec_port(std::string_view spec, std::string* error) {
-    int port;
+    int port = -1;
     if (spec.starts_with("tcp:")) {
-        if (!parse_tcp_socket_spec(spec, nullptr, &port, nullptr, error)) {
+        std::optional<TcpSocketSpec> tcp = parse_tcp_socket_spec(spec, *error);
+        if (!tcp) {
             return -1;
         }
+        port = tcp->port;
     } else if (spec.starts_with("vsock:")) {
 #if ADB_LINUX
         std::string spec_str(spec);
@@ -170,8 +204,7 @@ static bool tcp_host_is_local(std::string_view hostname) {
 
 bool is_socket_spec(std::string_view spec) {
     for (const auto& it : kLocalSocketTypes) {
-        std::string prefix = it.first + ":";
-        if (spec.starts_with(prefix)) {
+        if (it.matches(spec)) {
             return true;
         }
     }
@@ -180,18 +213,14 @@ bool is_socket_spec(std::string_view spec) {
 
 bool is_local_socket_spec(std::string_view spec) {
     for (const auto& it : kLocalSocketTypes) {
-        std::string prefix = it.first + ":";
-        if (spec.starts_with(prefix)) {
+        if (it.matches(spec)) {
             return true;
         }
     }
 
     std::string error;
-    std::string hostname;
-    if (!parse_tcp_socket_spec(spec, &hostname, nullptr, nullptr, &error)) {
-        return false;
-    }
-    return tcp_host_is_local(hostname);
+    std::optional<TcpSocketSpec> tcp = parse_tcp_socket_spec(spec, error);
+    return tcp && tcp_host_is_local(tcp->hostname);
 }
 
 bool check_adb_vsock_cid_port(int cid, int port, std::string* error) {
@@ -208,66 +237,66 @@ bool check_adb_vsock_cid_port(int cid, int port, std::string* error) {
 #endif
 }
 
-bool socket_spec_connect(unique_fd* fd, std::string_view address, int* port,
-                         std::string* transport_name, std::string* error) {
+bool socket_spec_connect(SocketConnection& result, std::string_view address, std::string& error) {
 #if !ADB_HOST
     if (!socket_access_allowed) {  // Check whether this security suppression is
         // active (initiated from minadbd), and if so disable socket communications
         // for the (min)deamon.
-        *error = "Suppressing minadbd socket communications";
+        error = "Suppressing minadbd socket communications";
         return false;
     }
 #endif
 
     if (address.starts_with("tcp:")) {
-        std::string hostname;
-        int port_value = port ? *port : 0;
-        if (!parse_tcp_socket_spec(address, &hostname, &port_value, transport_name, error)) {
+        std::optional<TcpSocketSpec> tcp = parse_tcp_socket_spec(address, error);
+        if (!tcp) {
             return false;
+        }
+        const std::string& hostname = tcp->hostname;
+        int port_value = tcp->port;
+        if (!tcp->canonical_address.empty()) {
+            result.transport_name = tcp->canonical_address;
         }
 
         if (tcp_host_is_local(hostname)) {
-            fd->reset(network_loopback_client(port_value, SOCK_STREAM, error));
+            result.fd.reset(network_loopback_client(port_value, SOCK_STREAM, out_param(error)));
         } else {
 #if !ADB_MDNS
-            fd->reset(network_connect(hostname, port_value, SOCK_STREAM, 0, error));
+            result.fd.reset(network_connect(hostname, port_value, SOCK_STREAM, 0, out_param(error)));
 #elif ADB_HOST
             // Check if the address is an mdns service we can connect to.
             if (auto mdns_info = mdns_get_connect_service_info(std::string(address.substr(4)));
                 mdns_info != std::nullopt) {
-                fd->reset(network_connect(mdns_info->v4_address_string(), mdns_info->port,
-                                          SOCK_STREAM, 0, error));
-                if (fd->get() != -1) {
+                result.fd.reset(network_connect(mdns_info->v4_address_string(), mdns_info->port,
+                                          SOCK_STREAM, 0, out_param(error)));
+                if (result.fd.get() != -1) {
                     // TODO(joshuaduong): We still show the ip address for the serial. Change it to
                     // use the mdns instance name, so we can adjust to address changes on
                     // reconnects.
                     port_value = mdns_info->port;
-                    if (transport_name) {
-                        *transport_name =
-                                fmt::format("{}.{}", mdns_info->instance, mdns_info->service);
-                    }
+                    result.transport_name =
+                            fmt::format("{}.{}", mdns_info->instance, mdns_info->service);
                 }
             } else {
-                fd->reset(network_connect(hostname, port_value, SOCK_STREAM, 0, error));
+                result.fd.reset(network_connect(hostname, port_value, SOCK_STREAM, 0, out_param(error)));
             }
 #else
             // Disallow arbitrary connections in adbd.
-            *error = "adbd does not support arbitrary tcp connections";
+            error = "adbd does not support arbitrary tcp connections";
             return false;
 #endif
         }
 
-        if (fd->get() > 0) {
+        if (result.fd.get() > 0) {
             int keepalive_interval = 1;
-            if (const char* keepalive_env = getenv("ADB_TCP_KEEPALIVE_INTERVAL")) {
-                android::base::ParseInt(keepalive_env, &keepalive_interval, 0);
+            if (std::optional<std::string> env = get_env("ADB_TCP_KEEPALIVE_INTERVAL")) {
+                const int interval = parse_int(*env).value_or(-1);
+                if (interval >= 0) keepalive_interval = interval;
             }
 
-            set_tcp_keepalive(fd->get(), keepalive_interval);
-            disable_tcp_nagle(fd->get());
-            if (port) {
-                *port = port_value;
-            }
+            set_tcp_keepalive(result.fd.get(), keepalive_interval);
+            disable_tcp_nagle(result.fd.get());
+            result.port = port_value;
             return true;
         }
         return false;
@@ -275,109 +304,135 @@ bool socket_spec_connect(unique_fd* fd, std::string_view address, int* port,
 #if ADB_LINUX
         std::string spec_str(address);
         std::vector<std::string> fragments = android::base::Split(spec_str, ":");
-        unsigned int port_value = port ? *port : 0;
+        unsigned int port_value = result.port;
         if (fragments.size() != 2 && fragments.size() != 3) {
-            *error = android::base::StringPrintf("expected vsock:cid or vsock:cid:port in '%s'",
+            error = android::base::StringPrintf("expected vsock:cid or vsock:cid:port in '%s'",
                                                  spec_str.c_str());
             errno = EINVAL;
             return false;
         }
         unsigned int cid = 0;
         if (!android::base::ParseUint(fragments[1], &cid)) {
-            *error = android::base::StringPrintf("could not parse vsock cid in '%s'",
+            error = android::base::StringPrintf("could not parse vsock cid in '%s'",
                                                  spec_str.c_str());
             errno = EINVAL;
             return false;
         }
         if (fragments.size() == 3 && !android::base::ParseUint(fragments[2], &port_value)) {
-            *error = android::base::StringPrintf("could not parse vsock port in '%s'",
+            error = android::base::StringPrintf("could not parse vsock port in '%s'",
                                                  spec_str.c_str());
             errno = EINVAL;
             return false;
         }
         if (port_value == 0) {
-            *error = android::base::StringPrintf("vsock port was not provided.");
+            error = android::base::StringPrintf("vsock port was not provided.");
             errno = EINVAL;
             return false;
         }
-        if (!check_adb_vsock_cid_port(cid, port_value, error)) {
+        if (!check_adb_vsock_cid_port(cid, port_value, &error)) {
             errno = EINVAL;
             return false;
         }
-        fd->reset(socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0));
-        if (fd->get() == -1) {
-            *error = "could not open vsock socket";
+        result.fd.reset(socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        if (result.fd.get() == -1) {
+            error = "could not open vsock socket";
             return false;
         }
         sockaddr_vm addr{};
         addr.svm_family = AF_VSOCK;
         addr.svm_port = port_value;
         addr.svm_cid = cid;
-        if (transport_name) {
-            *transport_name = android::base::StringPrintf("vsock:%u:%d", cid, port_value);
-        }
-        if (connect(fd->get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) {
+        result.transport_name = android::base::StringPrintf("vsock:%u:%d", cid, port_value);
+        if (connect(result.fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) {
             int error_num = errno;
-            *error = android::base::StringPrintf("could not connect to vsock address '%s'",
+            error = android::base::StringPrintf("could not connect to vsock address '%s'",
                                                  spec_str.c_str());
             errno = error_num;
             return false;
         }
-        if (port) {
-            *port = port_value;
-        }
+        result.port = port_value;
         return true;
 #else   // ADB_LINUX
-        *error = "vsock is only supported on Linux";
+        error = "vsock is only supported on Linux";
         return false;
 #endif  // ADB_LINUX
     } else if (address.starts_with("acceptfd:")) {
-        *error = "cannot connect to acceptfd";
+        error = "cannot connect to acceptfd";
         return false;
     }
 
     for (const auto& it : kLocalSocketTypes) {
-        std::string prefix = it.first + ":";
-        if (address.starts_with(prefix)) {
-            if (!it.second.available) {
-                *error = StringPrintf("socket type %s is unavailable on this platform",
-                                      it.first.c_str());
+        if (it.matches(address)) {
+            if (!it.available) {
+                error = StringPrintf("socket type %s is unavailable on this platform",
+                                      it.name().c_str());
                 return false;
             }
 
-            fd->reset(network_local_client(&address[prefix.length()], it.second.socket_namespace,
-                                           SOCK_STREAM, error));
+            result.fd.reset(network_local_client(it.rest(address).c_str(), it.socket_namespace,
+                                           SOCK_STREAM, out_param(error)));
 
-            if (fd->get() < 0) {
-                *error = android::base::StringPrintf("could not connect to %s address '%s' (%s)",
-                                                     it.first.c_str(), std::string(address).c_str(),
-                                                     error->c_str());
+            if (result.fd.get() < 0) {
+                error = android::base::StringPrintf("could not connect to %s address '%s' (%s)",
+                                                     it.name().c_str(), std::string(address).c_str(),
+                                                     error.c_str());
                 return false;
             }
 
-            if (transport_name) {
-                *transport_name = address;
-            }
+            result.transport_name = address;
             return true;
         }
     }
 
-    *error = "unknown socket specification: ";
-    *error += address;
+    error = "unknown socket specification: ";
+    error += address;
     return false;
 }
 
+bool socket_spec_connect(unique_fd* fd, std::string_view address, int* ADB_NULLABLE port,
+                         std::string* ADB_NULLABLE transport_name, std::string* error) {
+    SocketConnection result;
+    if (port) result.port = *port;
+    const bool connected = socket_spec_connect(result, address, *error);
+    *fd = std::move(result.fd);
+    if (port) *port = result.port;
+    if (transport_name && !result.transport_name.empty()) {
+        *transport_name = std::move(result.transport_name);
+    }
+    return connected;
+}
+
+#if !ADB_WINDOWS
+// Trusted: ParseUint returns its result through a pointer.
+__unsafe static std::optional<int> parse_inherited_fd(std::string_view text) {
+    unsigned int fd;
+    if (!ParseUint(&fd, text) || fd > std::numeric_limits<int>::max()) return std::nullopt;
+    return static_cast<int>(fd);
+}
+
+__unsafe static bool is_socket(int fd) {
+    int type;
+    socklen_t type_size = sizeof(type);
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) == 0;
+}
+
+__unsafe static int dup_cloexec(int fd) {
+    return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+}
+#endif
+
 int socket_spec_listen(std::string_view spec, std::string* error, int* resolved_port) {
     if (spec.starts_with("tcp:")) {
-        std::string hostname;
-        int port;
-        if (!parse_tcp_socket_spec(spec, &hostname, &port, nullptr, error)) {
+        std::optional<TcpSocketSpec> tcp = parse_tcp_socket_spec(spec, *error);
+        if (!tcp) {
             return -1;
         }
+        const std::string& hostname = tcp->hostname;
+        const int port = tcp->port;
 
         int result;
 #if ADB_HOST
-        if (hostname.empty() && gListenAll) {
+        if (hostname.empty() && listen_all()) {
 #else
         if (hostname.empty()) {
 #endif
@@ -418,7 +473,7 @@ int socket_spec_listen(std::string_view spec, std::string* error, int* resolved_
         if (serverfd == -1) {
             int error_num = errno;
             *error = android::base::StringPrintf("could not create vsock server: '%s'",
-                                                 strerror(error_num));
+                                                 errno_str(error_num).c_str());
             errno = error_num;
             return -1;
         }
@@ -445,7 +500,8 @@ int socket_spec_listen(std::string_view spec, std::string* error, int* resolved_
         *error = "vsock is only supported on linux";
         return -1;
 #endif  // ADB_LINUX
-    } else if (ConsumePrefix(&spec, "acceptfd:")) {
+    } else if (spec.starts_with("acceptfd:")) {
+        spec.remove_prefix(9);
 #if ADB_WINDOWS
         *error = "socket activation not supported under Windows";
         return -1;
@@ -453,16 +509,16 @@ int socket_spec_listen(std::string_view spec, std::string* error, int* resolved_
         // We inherited the socket from some kind of launcher. It's already bound and
         // listening. Return a copy of the FD instead of the FD itself so we implement the
         // normal "listen" contract and can succeed more than once.
-        unsigned int fd_u;
-        if (!ParseUint(&fd_u, spec) || fd_u > std::numeric_limits<int>::max()) {
+        const std::optional<int> parsed_fd = parse_inherited_fd(spec);
+        if (!parsed_fd) {
             *error = "invalid fd";
             return -1;
         }
-        int fd = static_cast<int>(fd_u);
+        const int fd = *parsed_fd;
         int flags = get_fd_flags(fd);
         if (flags < 0) {
             *error = android::base::StringPrintf("could not get flags of inherited fd %d: '%s'", fd,
-                                                 strerror(errno));
+                                                 errno_str().c_str());
             return -1;
         }
         if (flags & FD_CLOEXEC) {
@@ -470,17 +526,15 @@ int socket_spec_listen(std::string_view spec, std::string* error, int* resolved_
             return -1;
         }
 
-        int dummy_sock_type;
-        socklen_t dummy_sock_type_size = sizeof(dummy_sock_type);
-        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &dummy_sock_type, &dummy_sock_type_size)) {
+        if (!is_socket(fd)) {
             *error = android::base::StringPrintf("fd %d does not refer to a socket", fd);
             return -1;
         }
 
-        int new_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        int new_fd = dup_cloexec(fd);
         if (new_fd < 0) {
             *error = android::base::StringPrintf("could not dup inherited fd %d: '%s'", fd,
-                                                 strerror(errno));
+                                                 errno_str().c_str());
             return -1;
         }
         return new_fd;
@@ -488,15 +542,14 @@ int socket_spec_listen(std::string_view spec, std::string* error, int* resolved_
     }
 
     for (const auto& it : kLocalSocketTypes) {
-        std::string prefix = it.first + ":";
-        if (spec.starts_with(prefix)) {
-            if (!it.second.available) {
+        if (it.matches(spec)) {
+            if (!it.available) {
                 *error = "attempted to listen on unavailable socket type: ";
                 *error += spec;
                 return -1;
             }
 
-            return network_local_server(&spec[prefix.length()], it.second.socket_namespace,
+            return network_local_server(it.rest(spec).c_str(), it.socket_namespace,
                                         SOCK_STREAM, error);
         }
     }

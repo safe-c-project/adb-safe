@@ -31,82 +31,83 @@ void APacketReader::add_packet(std::unique_ptr<apacket> packet) {
 }
 
 APacketReader::AddResult APacketReader::add_bytes(Block&& block) noexcept {
-    if (block.remaining() == 0) {
-        return OK;
-    }
+    while (block.remaining() > 0) {
+        DLOG(USB) << "Received " << block.remaining() << " bytes";
 
-    DLOG(USB) << "Received " << block.remaining() << " bytes";
-
-    header_.fillFrom(block);
-    if (!header_.is_full()) {
-        // We don't have a full header. Nothing much we can do here, except wait for the next block.
-        return OK;
-    }
-
-    // From here, we have a full header and we can peek to see how much payload is expected.
-    auto m = reinterpret_cast<amessage*>(header_.data());
-
-    // Is the packet buggy?
-    if (m->data_length > MAX_PAYLOAD) {
-        DLOG(USB) << "Payload > " << MAX_PAYLOAD;
-        prepare_for_next_packet();
-        return ERROR;
-    }
-
-    // Is it a packet without payload? If it is, we have an apacket.
-    if (m->data_length == 0) {
-        packet_ = std::make_unique<apacket>();
-        packet_->msg = *reinterpret_cast<amessage*>(header_.data());
-        packet_->payload = Block{0};
-        add_packet(std::move(packet_));
-        return add_bytes(std::move(block));
-    }
-
-    // In most cases (when the USB layer works as intended) this should be where we have the header
-    // but no payload. The odds of using a fast (std::move) are good but we don't know yet. If
-    // there is nothing remaining, wait until payload packet shows up.
-    if (block.remaining() == 0) {
-        DLOG(USB) << "Packet " << command_to_string(m->command) << " needs " << m->data_length
-                  << " bytes.";
-        return OK;
-    }
-
-    // We just received the first block for the packet payload. We may be able to use
-    // std::move (fast). If we can't std::move it, we allocate to store the payload as a fallback
-    // mechanism (slow).
-    if (!packet_) {
-        packet_ = std::make_unique<apacket>();
-        packet_->msg = *reinterpret_cast<amessage*>(header_.data());
-
-        if (block.position() == 0 && block.remaining() == packet_->msg.data_length) {
-            // The block is exactly the expected size and nothing was read from it.
-            // Move it and we are done.
-            DLOG(USB) << "Zero-copy";
-            packet_->payload = std::move(block);
-            add_packet(std::move(packet_));
+        header_.fillFrom(block);
+        if (!header_.is_full()) {
+            // We don't have a full header. Nothing much we can do here, except wait for the next block.
             return OK;
-        } else {
-            DLOG(USB) << "Falling back: Allocating block " << packet_->msg.data_length;
-            packet_->payload.resize(packet_->msg.data_length);
         }
-    }
 
-    // Fallback (we could not std::move). Fill the payload with incoming block.
-    packet_->payload.fillFrom(block);
+        // From here, we have a full header and we can peek to see how much payload is expected.
+        amessage msg;
+        copy_bytes(message_bytes(msg), header_.bytes());
 
-    // If we have all the bytes we needed for the payload, we have a packet. Add it to the list.
-    if (packet_->payload.is_full()) {
-        packet_->payload.rewind();
-        add_packet(std::move(packet_));
-    } else {
-        DLOG(USB) << "Need " << packet_->payload.remaining() << " bytes to full packet";
-    }
+        // Is the packet buggy?
+        if (msg.data_length > MAX_PAYLOAD) {
+            DLOG(USB) << "Payload > " << MAX_PAYLOAD;
+            prepare_for_next_packet();
+            return ERROR;
+        }
 
-    // If we still have more data, start parsing the next packet via recursion.
-    if (block.remaining() > 0) {
-        DLOG(USB) << "Detected block with merged payload-header (remaining=" << block.remaining()
-                  << " bytes)";
-        return add_bytes(std::move(block));
+        // Is it a packet without payload? If it is, we have an apacket.
+        if (msg.data_length == 0) {
+            auto packet = std::make_unique<apacket>();
+            packet->msg = msg;
+            add_packet(std::move(packet));
+            continue;
+        }
+
+        // In most cases (when the USB layer works as intended) this should be where we have the header
+        // but no payload. The odds of using a fast (std::move) are good but we don't know yet. If
+        // there is nothing remaining, wait until payload packet shows up.
+        if (block.remaining() == 0) {
+            DLOG(USB) << "Packet " << command_to_string(msg.command) << " needs " << msg.data_length
+                      << " bytes.";
+            return OK;
+        }
+
+        // We just received the first block for the packet payload. We may be able to use
+        // std::move (fast). If we can't std::move it, we allocate to store the payload as a fallback
+        // mechanism (slow).
+        std::unique_ptr<apacket> packet = std::make_unique<apacket>();
+        if (packet_) {
+            packet.swap(packet_);
+            packet_ = nullptr;
+        } else {
+            packet->msg = msg;
+
+            if (block.position() == 0 && block.remaining() == packet->msg.data_length) {
+                // The block is exactly the expected size and nothing was read from it.
+                // Move it and we are done.
+                DLOG(USB) << "Zero-copy";
+                packet->payload = std::move(block);
+                add_packet(std::move(packet));
+                return OK;
+            } else {
+                DLOG(USB) << "Falling back: Allocating block " << packet->msg.data_length;
+                packet->payload.resize(packet->msg.data_length);
+            }
+        }
+
+        // Fallback (we could not std::move). Fill the payload with incoming block.
+        packet->payload.fillFrom(block);
+
+        // If we have all the bytes we needed for the payload, we have a packet. Add it to the list.
+        if (packet->payload.is_full()) {
+            packet->payload.rewind();
+            add_packet(std::move(packet));
+        } else {
+            DLOG(USB) << "Need " << packet->payload.remaining() << " bytes to full packet";
+            packet_ = std::move(packet);
+        }
+
+        // If we still have more data, start parsing the next packet.
+        if (block.remaining() > 0) {
+            DLOG(USB) << "Detected block with merged payload-header (remaining=" << block.remaining()
+                      << " bytes)";
+        }
     }
 
     return OK;

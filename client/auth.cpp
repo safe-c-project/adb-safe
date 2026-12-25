@@ -16,6 +16,10 @@
 
 #include "sysdeps.h"
 
+// Before boringssl: with its begin() and end() templates in scope, the checker takes those of Block
+// for two unrelated ranges (PORT.md, gap 02).
+#include "types.h"
+
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,8 +30,12 @@
 
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <span>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <adb/crypto/rsa_2048_key.h>
 #include <adb/crypto/x509_generator.h>
@@ -37,6 +45,7 @@
 #include <android-base/file.h>
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
+#include <android-base/thread_annotations.h>
 #include <crypto_utils/android_pubkey.h>
 #include <openssl/base64.h>
 #include <openssl/evp.h>
@@ -51,15 +60,30 @@
 #include "adb_utils.h"
 #include "transport.h"
 
-static std::mutex& g_keys_mutex = *new std::mutex;
-static std::map<std::string, std::shared_ptr<RSA>>& g_keys =
-    *new std::map<std::string, std::shared_ptr<RSA>>;
+typedef std::map<std::string, std::shared_ptr<RSA>> KeyMap;
+
+// The loaded private keys by fingerprint. Leaked on purpose: the handshake threads use it.
+class __unsafe Keys {
+  public:
+    __unsafe static std::mutex& mutex() {
+        static auto& mutex = *new std::mutex();
+        return mutex;
+    }
+    __unsafe static KeyMap& map() REQUIRES(mutex()) {
+        static auto& map = *new KeyMap();
+        return map;
+    }
+};
+
+#if defined(__linux__)
 static std::map<int, std::string>& g_monitored_paths = *new std::map<int, std::string>;
+#endif
 
 using namespace adb::crypto;
 using namespace adb::tls;
 
-static bool generate_key(const std::string& file) {
+// The functions that call boringssl or stdio are trusted: they take and own raw C pointers.
+__unsafe static bool generate_key(const std::string& file) {
     DLOG(AUTH) << "generate_key(" << file << ")...";
 
     auto rsa_2048 = CreateRSA2048Key();
@@ -103,9 +127,9 @@ static bool generate_key(const std::string& file) {
     return true;
 }
 
-static std::string hash_key(RSA* key) {
+__unsafe static std::string hash_key(const std::shared_ptr<RSA>& key) {
     unsigned char* pubkey = nullptr;
-    int len = i2d_RSA_PUBKEY(key, &pubkey);
+    int len = i2d_RSA_PUBKEY(key.get(), &pubkey);
     if (len < 0) {
         LOG(ERROR) << "failed to encode RSA public key";
         return std::string();
@@ -118,7 +142,7 @@ static std::string hash_key(RSA* key) {
     return result;
 }
 
-static std::shared_ptr<RSA> read_key_file(const std::string& file) {
+__unsafe static std::shared_ptr<RSA> ADB_NULLABLE read_key_file(const std::string& file) {
     std::unique_ptr<FILE, decltype(&fclose)> fp(fopen(file.c_str(), "r"), fclose);
     if (!fp) {
         PLOG(ERROR) << "Failed to open '" << file << "'";
@@ -137,36 +161,47 @@ static std::shared_ptr<RSA> read_key_file(const std::string& file) {
 }
 
 static bool load_key(const std::string& file) {
-    std::shared_ptr<RSA> key = read_key_file(file);
+    std::shared_ptr<RSA> ADB_NULLABLE key = read_key_file(file);
     if (!key) {
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(g_keys_mutex);
-    std::string fingerprint = hash_key(key.get());
-    bool already_loaded = g_keys.contains(fingerprint);
+    std::lock_guard<std::mutex> lock(Keys::mutex());
+    KeyMap& keys = Keys::map();
+    std::string fingerprint = hash_key(key);
+    bool already_loaded = keys.contains(fingerprint);
     if (!already_loaded) {
-        g_keys[fingerprint] = std::move(key);
+        keys[fingerprint] = std::move(key);
     }
     DLOG(AUTH) << (already_loaded ? "ignored already-loaded" : "loaded new") << " key from '"
                << file << "' with fingerprint " << SHA256BitsToHexString(fingerprint);
     return true;
 }
 
+__unsafe static std::optional<std::vector<std::string>> list_directory(const std::string& path) {
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(path.c_str()), closedir);
+    if (!dir) return std::nullopt;
+    std::vector<std::string> names;
+    while (struct dirent* dent = readdir(dir.get())) {
+        names.push_back(dent->d_name);
+    }
+    return names;
+}
+
 static bool load_keys(const std::string& path, bool allow_dir = true) {
     DLOG(AUTH) << "load_keys '" << path << "'...";
 
-    struct stat st;
-    if (stat(path.c_str(), &st) != 0) {
+    std::optional<struct stat> st = stat_path(path);
+    if (!st) {
         PLOG(ERROR) << "load_keys: failed to stat '" << path << "'";
         return false;
     }
 
-    if (S_ISREG(st.st_mode)) {
+    if (S_ISREG(st->st_mode)) {
         return load_key(path);
     }
 
-    if (S_ISDIR(st.st_mode)) {
+    if (S_ISDIR(st->st_mode)) {
         if (!allow_dir) {
             // inotify isn't recursive. It would break expectations to load keys in nested
             // directories but not monitor them for new keys.
@@ -174,15 +209,14 @@ static bool load_keys(const std::string& path, bool allow_dir = true) {
             return false;
         }
 
-        std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(path.c_str()), closedir);
-        if (!dir) {
+        std::optional<std::vector<std::string>> names = list_directory(path);
+        if (!names) {
             PLOG(ERROR) << "load_keys: failed to open directory '" << path << "'";
             return false;
         }
 
         bool result = false;
-        while (struct dirent* dent = readdir(dir.get())) {
-            std::string name = dent->d_name;
+        for (const std::string& name : *names) {
 
             // We can't use dent->d_type here because it's not available on Windows.
             if (name == "." || name == "..") {
@@ -199,7 +233,7 @@ static bool load_keys(const std::string& path, bool allow_dir = true) {
         return result;
     }
 
-    LOG(ERROR) << "load_keys: unexpected type for '" << path << "': 0x" << std::hex << st.st_mode;
+    LOG(ERROR) << "load_keys: unexpected type for '" << path << "': 0x" << std::hex << st->st_mode;
     return false;
 }
 
@@ -214,8 +248,7 @@ static bool load_userkey() {
         return false;
     }
 
-    struct stat buf;
-    if (stat(path.c_str(), &buf) == -1) {
+    if (!stat_path(path)) {
         DLOG(AUTH) << "User key '" << path << "' does not exist...";
         if (!generate_key(path)) {
             LOG(ERROR) << "Failed to generate new key";
@@ -227,13 +260,13 @@ static bool load_userkey() {
 }
 
 static std::set<std::string> get_vendor_keys() {
-    const char* adb_keys_path = getenv("ADB_VENDOR_KEYS");
-    if (adb_keys_path == nullptr) {
+    std::optional<std::string> adb_keys_path = get_env("ADB_VENDOR_KEYS");
+    if (!adb_keys_path) {
         return std::set<std::string>();
     }
 
     std::set<std::string> result;
-    for (const auto& path : android::base::Split(adb_keys_path, ENV_PATH_SEPARATOR_STR)) {
+    for (const auto& path : android::base::Split(*adb_keys_path, ENV_PATH_SEPARATOR_STR)) {
         // Malformed env variable (e.g.: ':<PATH>') can result in split returning empty string.
         if (path.empty()) {
             continue;
@@ -247,8 +280,8 @@ std::deque<std::shared_ptr<RSA>> adb_auth_get_private_keys() {
     std::deque<std::shared_ptr<RSA>> result;
 
     // Copy all the currently known keys.
-    std::lock_guard<std::mutex> lock(g_keys_mutex);
-    for (const auto& it : g_keys) {
+    std::lock_guard<std::mutex> lock(Keys::mutex());
+    for (const auto& it : Keys::map()) {
         result.push_back(it.second);
     }
 
@@ -260,9 +293,10 @@ std::deque<std::shared_ptr<RSA>> adb_auth_get_private_keys() {
     return result;
 }
 
-static std::string adb_auth_sign(RSA* key, const char* token, size_t token_size) {
-    if (token_size != TOKEN_SIZE) {
-        LOG(WARNING) << "Unexpected token size=" << token_size;
+__unsafe static std::string adb_auth_sign(const std::shared_ptr<RSA>& key,
+                                          std::span<const char> token) {
+    if (token.size() != TOKEN_SIZE) {
+        LOG(WARNING) << "Unexpected token size=" << token.size();
         return std::string();
     }
 
@@ -270,8 +304,8 @@ static std::string adb_auth_sign(RSA* key, const char* token, size_t token_size)
     result.resize(MAX_PAYLOAD);
 
     unsigned int len;
-    if (!RSA_sign(NID_sha1, reinterpret_cast<const uint8_t*>(token), token_size,
-                  reinterpret_cast<uint8_t*>(&result[0]), &len, key)) {
+    if (!RSA_sign(NID_sha1, reinterpret_cast<const uint8_t*>(token.data()), token.size(),
+                  reinterpret_cast<uint8_t*>(&result[0]), &len, key.get())) {
         return std::string();
     }
 
@@ -281,7 +315,7 @@ static std::string adb_auth_sign(RSA* key, const char* token, size_t token_size)
     return result;
 }
 
-static bool pubkey_from_privkey(std::string* out, const std::string& path) {
+__unsafe static bool pubkey_from_privkey(std::string* out, const std::string& path) {
     std::shared_ptr<RSA> privkey = read_key_file(path);
     if (!privkey) {
         return false;
@@ -319,22 +353,22 @@ std::string adb_auth_get_userkey() {
     }
 
     std::string result;
-    if (!pubkey_from_privkey(&result, path)) {
+    if (!pubkey_from_privkey(out_param(result), path)) {
         return "";
     }
     return result;
 }
 
-int adb_auth_keygen(const char* filename) {
+int adb_auth_keygen(const std::string& filename) {
     return !generate_key(filename);
 }
 
-int adb_auth_pubkey(const char* filename) {
+int adb_auth_pubkey(const std::string& filename) {
     std::string pubkey;
-    if (!pubkey_from_privkey(&pubkey, filename)) {
+    if (!pubkey_from_privkey(out_param(pubkey), filename)) {
         return 1;
     }
-    fprintf(stdout, "%s\n", pubkey.data());
+    fprintf(stdout, "%s\n", pubkey.c_str());
     return 0;
 }
 
@@ -453,12 +487,13 @@ static void send_auth_publickey(atransport* t) {
     p->msg.arg0 = ADB_AUTH_RSAPUBLICKEY;
 
     // adbd expects a null-terminated string.
-    p->payload.assign(key.data(), key.data() + key.size() + 1);
+    key.push_back('\0');
+    p->payload.assign(key);
     p->msg.data_length = p->payload.size();
     send_packet(p, t);
 }
 
-void send_auth_response(const char* token, size_t token_size, atransport* t) {
+void send_auth_response(std::span<const char> token, atransport* t) {
     std::shared_ptr<RSA> key = t->NextKey();
     if (key == nullptr) {
         // No more private keys to try, send the public key.
@@ -471,7 +506,7 @@ void send_auth_response(const char* token, size_t token_size, atransport* t) {
     DLOG(AUTH) << "Calling send_auth_response";
     apacket* p = get_apacket();
 
-    std::string result = adb_auth_sign(key.get(), token, token_size);
+    std::string result = adb_auth_sign(key, token);
     if (result.empty()) {
         LOG(WARNING) << "Error signing the token";
         put_apacket(p);
@@ -480,30 +515,55 @@ void send_auth_response(const char* token, size_t token_size, atransport* t) {
 
     p->msg.command = A_AUTH;
     p->msg.arg0 = ADB_AUTH_SIGNATURE;
-    p->payload.assign(result.begin(), result.end());
+    p->payload.assign(result);
     p->msg.data_length = p->payload.size();
     send_packet(p, t);
 }
 
-void adb_auth_tls_handshake(atransport* t) {
-    std::thread([t]() {
-        std::shared_ptr<RSA> key = t->Key();
-        if (key == nullptr) {
-            // Can happen if !auth_required
-            DLOG(AUTH) << "t->auth_key not set before handshake";
-            key = t->NextKey();
-            CHECK(key);
-        }
+// Trusted: boringssl takes a non-const key, and only reads it.
+__unsafe static bool do_tls_handshake(const std::shared_ptr<Connection>& connection,
+                                       const std::shared_ptr<RSA>& key) {
+    return connection->DoTlsHandshake(key.get());
+}
 
-        DLOG(AUTH) << "Attempting to TLS handshake";
-        bool success = t->connection()->DoTlsHandshake(key.get());
-        if (success) {
-            DLOG(AUTH) << "Handshake succeeded. Waiting for CNXN packet...";
-        } else {
-            DLOG(AUTH) << "Handshake failed. Kicking transport";
-            t->Kick();
-        }
-    }).detach();
+static void run_tls_handshake(const std::shared_ptr<RSA>& key,
+                              const std::shared_ptr<Connection>& connection, TransportId id) {
+    DLOG(AUTH) << "Attempting to TLS handshake";
+    if (do_tls_handshake(connection, key)) {
+        DLOG(AUTH) << "Handshake succeeded. Waiting for CNXN packet...";
+        return;
+    }
+    DLOG(AUTH) << "Handshake failed. Kicking transport";
+    // Look the transport up on the fdevent thread, where it cannot be deleted under us.
+    fdevent_run_on_looper([id]() {
+        std::string error;
+        atransport* t = acquire_one_transport(kTransportAny, nullptr, id, nullptr, out_param(error),
+                                              true);
+        if (t) t->Kick();
+    });
+}
+
+// Trusted: a detached thread. It owns its arguments and uses no other state of the caller.
+__unsafe static void start_tls_handshake(std::shared_ptr<RSA> key,
+                                         std::shared_ptr<Connection> connection, TransportId id) {
+    std::thread(run_tls_handshake, std::move(key), std::move(connection), id).detach();
+}
+
+void adb_auth_tls_handshake(atransport* t) {
+    // Runs on the fdevent thread. The handshake thread must not touch |t|: the fdevent thread
+    // may delete it meanwhile (a kick, then transport_destroy). It gets the key, the connection
+    // (kept alive by the shared_ptr) and the transport's id instead.
+    std::shared_ptr<RSA> key = t->Key();
+    if (key == nullptr) {
+        // Can happen if !auth_required
+        DLOG(AUTH) << "t->auth_key not set before handshake";
+        key = t->NextKey();
+        CHECK(key);
+    }
+    std::shared_ptr<Connection> connection = t->connection();
+    TransportId id = t->id;
+
+    start_tls_handshake(std::move(key), std::move(connection), id);
 }
 
 // Callback given to SSL_set_cert_cb to select a certificate when server requests
@@ -539,9 +599,10 @@ int adb_tls_set_certificate(SSL* ssl) {
             continue;
         }
         // Check against our list of encoded keys for a match
-        std::lock_guard<std::mutex> lock(g_keys_mutex);
-        auto rsa_priv_key = g_keys.find(*encoded_key);
-        if (rsa_priv_key != g_keys.end()) {
+        std::lock_guard<std::mutex> lock(Keys::mutex());
+        const KeyMap& keys = Keys::map();
+        auto rsa_priv_key = keys.find(*encoded_key);
+        if (rsa_priv_key != keys.end()) {
             DLOG(AUTH) << "Got SHA256 match on a key";
             bssl::UniquePtr<EVP_PKEY> evp_pkey(EVP_PKEY_new());
             CHECK(EVP_PKEY_set1_RSA(evp_pkey.get(), rsa_priv_key->second.get()));

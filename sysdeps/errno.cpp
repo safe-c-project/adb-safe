@@ -19,10 +19,9 @@
 #include <errno.h>
 
 #include <thread>
-#include <unordered_map>
-#include <utility>
+#include <optional>
 
-#include "adb.h"
+#include "adb_utils.h"
 
 // Use the linux asm-generic values for errno (which are used on all android architectures).
 #define ERRNO_VALUES()             \
@@ -54,43 +53,39 @@ ERRNO_VALUES();
 #undef ERRNO_VALUE
 #endif
 
-static std::unordered_map<int, int>* generate_host_to_wire() {
-    auto result = new std::unordered_map<int, int>();
+static std::optional<int> host_to_wire(int error) {
 #define ERRNO_VALUE(error_name, wire_value) \
-    result->insert(std::make_pair((error_name), (wire_value)))
+    if (error == (error_name)) return (wire_value)
     ERRNO_VALUES();
 #undef ERRNO_VALUE
-    return result;
+    return std::nullopt;
 }
 
-static std::unordered_map<int, int>* generate_wire_to_host() {
-    auto result = new std::unordered_map<int, int>();
+static std::optional<int> wire_to_host(int error) {
 #define ERRNO_VALUE(error_name, wire_value) \
-    result->insert(std::make_pair((wire_value), (error_name)))
+    if (error == (wire_value)) return (error_name)
     ERRNO_VALUES();
 #undef ERRNO_VALUE
-    return result;
+    return std::nullopt;
 }
-
-static std::unordered_map<int, int>& host_to_wire = *generate_host_to_wire();
-static std::unordered_map<int, int>& wire_to_host = *generate_wire_to_host();
 
 int errno_to_wire(int error) {
-    auto it = host_to_wire.find(error);
-    if (it == host_to_wire.end()) {
-        LOG(ERROR) << "failed to convert errno " << error << " (" << strerror(error) << ") to wire";
+    std::optional<int> wire = host_to_wire(error);
+    if (!wire) {
+        LOG(ERROR) << "failed to convert errno " << error << " (" << errno_str(error)
+                   << ") to wire";
 
         // Return EIO;
         return 5;
     }
-    return it->second;
+    return *wire;
 }
 
 int errno_from_wire(int error) {
-    auto it = host_to_wire.find(error);
-    if (it == host_to_wire.end()) {
+    std::optional<int> host = wire_to_host(error);
+    if (!host) {
         LOG(ERROR) << "failed to convert errno " << error << " from wire";
         return EIO;
     }
-    return it->second;
+    return *host;
 }

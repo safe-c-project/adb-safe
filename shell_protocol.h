@@ -20,7 +20,11 @@
 
 #include <android-base/macros.h>
 
-#include "adb.h"
+#include <array>
+#include <span>
+
+#include "adb_protocol.h"
+#include "safe_cxx.h"
 #include "adb_unique_fd.h"
 
 // Class to send and receive shell protocol packets.
@@ -65,11 +69,16 @@ class ShellProtocol {
     virtual ~ShellProtocol();
 
     // Returns a pointer to the data buffer.
-    const char* data() const { return buffer_ + kHeaderSize; }
-    char* data() { return buffer_ + kHeaderSize; }
+    __unsafe const char* data() const ADB_LIFETIMEBOUND { return buffer_.data() + kHeaderSize; }
+    __unsafe char* data() ADB_LIFETIMEBOUND { return buffer_.data() + kHeaderSize; }
+
+    // The data of the packet that Read() returned.
+    std::span<const char> payload() const ADB_LIFETIMEBOUND {
+        return std::span<const char>(buffer_).subspan(kHeaderSize, data_length_);
+    }
 
     // Returns the total capacity of the data buffer.
-    size_t data_capacity() const { return buffer_end_ - data(); }
+    size_t data_capacity() const { return data_capacity_; }
 
     // Reads a packet from the FD.
     //
@@ -105,12 +114,12 @@ class ShellProtocol {
     };
 
     borrowed_fd fd_;
-    char buffer_[kBufferSize];
+    std::array<char, kBufferSize> buffer_{};
     size_t data_length_ = 0, bytes_left_ = 0;
 
     // We need to be able to modify this value for testing purposes, but it
     // will stay constant during actual program use.
-    char* buffer_end_ = buffer_ + sizeof(buffer_);
+    size_t data_capacity_ = kBufferSize - kHeaderSize;
 
     friend class ShellProtocolTest;
 

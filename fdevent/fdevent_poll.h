@@ -28,22 +28,6 @@
 #include "adb_unique_fd.h"
 #include "fdevent.h"
 
-struct PollNode {
-  fdevent* fde;
-  adb_pollfd pollfd;
-
-  explicit PollNode(fdevent* fde) : fde(fde) {
-      memset(&pollfd, 0, sizeof(pollfd));
-      pollfd.fd = fde->fd.get();
-
-#if defined(__linux__)
-      // Always enable POLLRDHUP, so the host server can take action when some clients disconnect.
-      // Then we can avoid leaving many sockets in CLOSE_WAIT state. See http://b/23314034.
-      pollfd.events = POLLRDHUP;
-#endif
-  }
-};
-
 struct fdevent_context_poll final : public fdevent_context {
     fdevent_context_poll();
     virtual ~fdevent_context_poll();
@@ -60,7 +44,11 @@ struct fdevent_context_poll final : public fdevent_context {
   protected:
     virtual void Interrupt() final;
 
-  public:
+  private:
+    // Trusted: the two calls into the base class pass it a pointer to its own map element.
+    __unsafe void InstallInterrupt(unique_fd fd);
+    __unsafe void DestroyInterrupt();
+
     unique_fd interrupt_fd_;
-    fdevent* interrupt_fde_ = nullptr;
+    UncheckedPtr<fdevent> interrupt_fde_;
 };

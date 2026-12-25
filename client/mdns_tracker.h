@@ -18,5 +18,5 @@
 
 #include "socket.h"
 
-asocket* create_mdns_tracker();
+__unsafe asocket* create_mdns_tracker();
 void update_mdns_trackers();

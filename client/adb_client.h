@@ -25,6 +25,8 @@
 #include "sysdeps.h"
 #include "transport.h"
 
+#include "safe_cxx.h"
+
 // Explicitly check the adb server version.
 // All of the commands below do this implicitly.
 // Only the first invocation of this function will check the server version.
@@ -53,18 +55,18 @@ bool adb_command(const std::string& service);
 bool adb_query(const std::string& service, std::string* _Nonnull result,
                std::string* _Nonnull error, bool force_switch_device = false);
 
-// Set the preferred transport to connect to.
-void adb_set_transport(TransportType type, const char* _Nullable serial, TransportId transport_id);
-void adb_get_transport(TransportType* _Nullable type, const char* _Nullable* _Nullable serial,
+// Set the preferred transport to connect to. |serial| must live to the end of the process.
+__unsafe void adb_set_transport(TransportType type, const char* _Nullable serial, TransportId transport_id);
+__unsafe void adb_get_transport(TransportType* _Nullable type, const char* _Nullable* _Nullable serial,
                        TransportId* _Nullable transport_id);
 
 // Set the server's "one device" id. This is either null, or a pointer to a serial number
 // or a pointer to a usb device path, the argument must live to the end of the process.
-void adb_set_one_device(const char* _Nullable one_device);
+__unsafe void adb_set_one_device(const char* _Nullable one_device);
 
 // Set the socket specification for the adb server.
 // This function can only be called once, and the argument must live to the end of the process.
-void adb_set_socket_spec(const char* _Nonnull socket_spec);
+__unsafe void adb_set_socket_spec(const char* _Nonnull socket_spec);
 
 // Send commands to the current emulator instance. Will fail if there is not
 // exactly one emulator connected (or if you use -s <serial> with a <serial>
@@ -80,7 +82,7 @@ bool adb_status(borrowed_fd fd, std::string* _Nonnull error);
 std::string format_host_command(const char* _Nonnull command);
 
 // Get the feature set of the current preferred transport.
-const std::optional<FeatureSet>& adb_get_feature_set(std::string* _Nullable error);
+std::optional<FeatureSet> adb_get_feature_set(std::string* _Nullable error);
 
 #if defined(__linux__)
 // Get the path of a file containing the path to the server executable, if the socket spec set via
@@ -88,9 +90,11 @@ const std::optional<FeatureSet>& adb_get_feature_set(std::string* _Nullable erro
 std::optional<std::string> adb_get_server_executable_path();
 #endif
 
-[[noreturn]] void error_exit(const char* _Nonnull fmt, ...) __attribute__((__format__(__printf__, 1, 2)));
-[[noreturn]] void perror_exit(const char* _Nonnull fmt, ...) __attribute__((__format__(__printf__, 1, 2)));
+[[noreturn]] __unsafe void error_exit(const char* _Nonnull fmt, ...) __attribute__((__format__(__printf__, 1, 2)));
+[[noreturn]] __unsafe void perror_exit(const char* _Nonnull fmt, ...) __attribute__((__format__(__printf__, 1, 2)));
 
 // Globally acccesible argv/envp, for the purpose of re-execing adb.
+#ifndef __SAFE_CXX__
 extern const char* _Nullable * _Nullable __adb_argv;
 extern const char* _Nullable * _Nullable __adb_envp;
+#endif

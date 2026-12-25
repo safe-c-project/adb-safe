@@ -58,7 +58,7 @@ fdevent_context_epoll::fdevent_context_epoll() {
 
 fdevent_context_epoll::~fdevent_context_epoll() {
     // Destroy calls virtual methods, but this class is final, so that's okay.
-    this->Destroy(this->interrupt_fde_);
+    this->Destroy(this->interrupt_fde_.get());
 }
 
 static epoll_event calculate_epoll_event(fdevent* fde) {
@@ -162,8 +162,8 @@ void fdevent_context_epoll::Loop() {
             }
 
             DLOG(FDEVENT) << android::base::StringPrintf("%s got events 0x%X",
-                                                         dump_fde(fde).c_str(), events);
-            auto& fde_event = fde_events.emplace_back(fde, events);
+                                                         dump_fde(*fde).c_str(), events);
+            auto& fde_event = fde_events.emplace_back(*fde, events);
             event_map[fde] = &fde_event;
             fde->last_active = post_poll;
         }
@@ -179,8 +179,8 @@ void fdevent_context_epoll::Loop() {
                     auto deadline = fde.last_active + *fde.timeout;
                     if (deadline < post_poll) {
                         events |= FDE_TIMEOUT;
-                        LOG(DEBUG) << dump_fde(&fde) << " timed out";
-                        fde_events.emplace_back(&fde, events);
+                        LOG(DEBUG) << dump_fde(fde) << " timed out";
+                        fde_events.emplace_back(fde, events);
                         fde.last_active = post_poll;
                     }
                 }

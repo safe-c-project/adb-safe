@@ -50,7 +50,7 @@ struct fdevent_context_epoll final : public fdevent_context {
   private:
     unique_fd epoll_fd_;
     unique_fd interrupt_fd_;
-    fdevent* interrupt_fde_ = nullptr;
+    UncheckedPtr<fdevent> interrupt_fde_;
 };
 
 #endif  // defined(__linux__)

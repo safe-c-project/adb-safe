@@ -21,6 +21,8 @@
 
 #include "adb_wifi.h"
 
+#include "safe_cxx.h"
+
 namespace mdns {
 
 struct MdnsInstance {
@@ -52,6 +54,6 @@ struct MdnsInstance {
 std::optional<MdnsInstance> mdns_parse_instance_name(std::string_view name);
 
 // Return true if mdns backend is enabled
-bool is_enabled();
+__unsafe bool is_enabled();
 
 }  // namespace mdns

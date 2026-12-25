@@ -27,6 +27,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include "safe_cxx.h"
+
 namespace adb {
 namespace tls {
 
@@ -111,13 +113,13 @@ class TlsConnection {
 
     // Create a new TlsConnection instance. |cert| and |priv_key| cannot be
     // empty.
-    static std::unique_ptr<TlsConnection> Create(Role role, std::string_view cert,
+    __unsafe static std::unique_ptr<TlsConnection> Create(Role role, std::string_view cert,
                                                  std::string_view priv_key,
                                                  android::base::borrowed_fd fd);
 
     // Helper to set the certificate and key strings to a SSL client/server.
     // Useful when in the set-certificate callback.
-    static bool SetCertAndKey(SSL* ssl, std::string_view cert_chain, std::string_view priv_key);
+    __unsafe static bool SetCertAndKey(SSL* ssl, std::string_view cert_chain, std::string_view priv_key);
 
   protected:
     TlsConnection() = default;

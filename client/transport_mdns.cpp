@@ -104,13 +104,13 @@ void OnServiceReceiverResult(const ServiceInfo& info, ServiceInfoState state) {
     switch (state) {
         case Created: {
             DLOG(MDNS) << "mdns stack reported service created " << info;
-            mdns::discovered_services.ServiceCreated(info);
+            mdns::service_created(info);
             AttemptAutoConnect(info);
             break;
         }
         case Updated: {
             DLOG(MDNS) << "mdns stack reported service updated " << info;
-            updated = mdns::discovered_services.ServiceUpdated(info);
+            updated = mdns::service_updated(info);
             if (updated) {
                 AttemptAutoConnect(info);
             }
@@ -118,7 +118,7 @@ void OnServiceReceiverResult(const ServiceInfo& info, ServiceInfoState state) {
         }
         case Deleted: {
             DLOG(MDNS) << "mdns stack reported service deleted " << info;
-            mdns::discovered_services.ServiceDeleted(info);
+            mdns::service_deleted(info);
             break;
         }
     }
@@ -135,7 +135,7 @@ void init_mdns_transport_discovery() {
 }
 
 bool adb_secure_connect_by_service_name(const std::string& instance_name) {
-    auto info = mdns::discovered_services.FindInstance(ADB_SERVICE_TLS, instance_name);
+    auto info = mdns::find_service(ADB_SERVICE_TLS, instance_name);
     if (info.has_value()) {
         return ConnectAdbSecureDevice(*info);
     }
@@ -156,7 +156,7 @@ std::string mdns_list_discovered_services() {
         result += fmt::format("{}\t{}\t{}:{}\n", si.instance, si.service, si.v4_address_string(),
                               si.port);
     };
-    mdns::discovered_services.ForAllServices(cb);
+    mdns::for_all_services(cb);
     return result;
 }
 
@@ -171,7 +171,7 @@ std::optional<ServiceInfo> mdns_get_connect_service_info(const std::string& name
 
     std::string fq_service =
             fmt::format("{}.{}", mdns_instance->service_name, mdns_instance->transport_type);
-    return mdns::discovered_services.FindInstance(fq_service, mdns_instance->instance_name);
+    return mdns::find_service(fq_service, mdns_instance->instance_name);
 }
 
 std::optional<ServiceInfo> mdns_get_pairing_service_info(const std::string& name) {
@@ -183,5 +183,5 @@ std::optional<ServiceInfo> mdns_get_pairing_service_info(const std::string& name
         return {};
     }
 
-    return mdns::discovered_services.FindInstance(ADB_SERVICE_PAIR, mdns_instance->instance_name);
+    return mdns::find_service(ADB_SERVICE_PAIR, mdns_instance->instance_name);
 }

@@ -16,30 +16,59 @@
 
 #include "detach.h"
 
+#include "adb_utils.h"
 #include "usb.h"
 
-AttachedDevices attached_devices [[clang::no_destroy]];
+void SerialSet::insert(std::string serial) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    serials_.insert(std::move(serial));
+}
+
+void SerialSet::erase(std::string serial) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    serials_.erase(serial);
+}
+
+bool SerialSet::contains(std::string serial) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return serials_.contains(serial);
+}
 
 void AttachedDevices::RegisterAttach(const std::string& serial) {
-    std::lock_guard<std::mutex> lock(attached_devices_mutex_);
     attached_devices_.insert(serial);
 }
 
 void AttachedDevices::RegisterDetach(const std::string& serial) {
-    std::lock_guard<std::mutex> lock(attached_devices_mutex_);
     attached_devices_.erase(serial);
-}
-
-bool AttachedDevices::IsAttached(const std::string& serial) {
-    std::lock_guard<std::mutex> lock(attached_devices_mutex_);
-    return attached_devices_.contains(serial);
 }
 
 bool AttachedDevices::ShouldStartDetached(const Connection& c) {
     if (!c.SupportsDetach()) {
         return false;
     }
-    static const char* env = getenv("ADB_LIBUSB_START_DETACHED");
-    static bool should_start_detached = env && strcmp("1", env) == 0;
-    return should_start_detached && !IsAttached(c.Serial());
+    static const bool should_start_detached =
+            get_env("ADB_LIBUSB_START_DETACHED") == std::string("1");
+    return should_start_detached && !attached_devices_.contains(c.Serial());
+}
+
+// The one AttachedDevices. Leaked on purpose, so that exit() does not run its destructor while
+// another thread uses it.
+class __unsafe TheAttachedDevices {
+  public:
+    __unsafe static AttachedDevices& get() {
+        static AttachedDevices& devices = *new AttachedDevices();
+        return devices;
+    }
+};
+
+void register_attached_device(const std::string& serial) {
+    TheAttachedDevices::get().RegisterAttach(serial);
+}
+
+void register_detached_device(const std::string& serial) {
+    TheAttachedDevices::get().RegisterDetach(serial);
+}
+
+bool should_start_detached(const Connection& connection) {
+    return TheAttachedDevices::get().ShouldStartDetached(connection);
 }

@@ -24,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -49,39 +50,61 @@
 #include "sysdeps/chrono.h"
 
 static void fdevent_interrupt(int fd, unsigned, void*) {
-    char buf[BUFSIZ];
-    ssize_t rc = TEMP_FAILURE_RETRY(adb_read(fd, buf, sizeof(buf)));
+    std::array<char, BUFSIZ> buf{};
+    ssize_t rc;
+    do {
+        rc = ReadFd(fd, buf);
+    } while (rc == -1 && errno == EINTR);
     if (rc == -1) {
         PLOG(FATAL) << "failed to read from fdevent interrupt fd";
     }
 }
 
-fdevent_context_poll::fdevent_context_poll() {
+__unsafe static bool make_socketpair(unique_fd& a, unique_fd& b) {
     int s[2];
     if (adb_socketpair(s) != 0) {
+        return false;
+    }
+    a.reset(s[0]);
+    b.reset(s[1]);
+    return true;
+}
+
+fdevent_context_poll::fdevent_context_poll() {
+    unique_fd interrupt;
+    unique_fd wakeup;
+    if (!make_socketpair(interrupt, wakeup)) {
         PLOG(FATAL) << "failed to create fdevent interrupt socketpair";
     }
 
-    if (!set_file_block_mode(s[0], false) || !set_file_block_mode(s[1], false)) {
+    if (!set_file_block_mode(interrupt, false) || !set_file_block_mode(wakeup, false)) {
         PLOG(FATAL) << "failed to make fdevent interrupt socket nonblocking";
     }
 
-    this->interrupt_fd_.reset(s[0]);
-    fdevent* fde = this->Create(unique_fd(s[1]), fdevent_interrupt, nullptr);
+    this->interrupt_fd_ = std::move(interrupt);
+    InstallInterrupt(std::move(wakeup));
+}
+
+void fdevent_context_poll::InstallInterrupt(unique_fd fd) {
+    fdevent* fde = this->Create(std::move(fd), fdevent_interrupt, nullptr);
     CHECK(fde != nullptr);
     this->Add(fde, FDE_READ);
 }
 
+void fdevent_context_poll::DestroyInterrupt() {
+    this->Destroy(this->interrupt_fde_.get());
+}
+
 fdevent_context_poll::~fdevent_context_poll() {
     // Destroy calls virtual methods, but this class is final, so that's okay.
-    this->Destroy(this->interrupt_fde_);
+    DestroyInterrupt();
 }
 
 void fdevent_context_poll::Set(fdevent* fde, unsigned events) {
     CheckLooperThread();
     fde->state = events;
     DLOG(FDEVENT) << android::base::StringPrintf("fdevent_set: %s, events = %u",
-                                                 dump_fde(fde).c_str(), events);
+                                                 dump_fde(*fde).c_str(), events);
 }
 
 static std::string dump_pollfds(const std::vector<adb_pollfd>& pollfds) {
@@ -94,9 +117,13 @@ static std::string dump_pollfds(const std::vector<adb_pollfd>& pollfds) {
         if (pollfd.events & POLLOUT) {
             op += "W";
         }
-        android::base::StringAppendF(&result, " %d(%s)", pollfd.fd, op.c_str());
+        result += android::base::StringPrintf(" %d(%s)", pollfd.fd, op.c_str());
     }
     return result;
+}
+
+__unsafe static int poll_fds(std::vector<adb_pollfd>& fds, int timeout_ms) {
+    return adb_poll(fds.data(), fds.size(), timeout_ms);
 }
 
 void fdevent_context_poll::Loop() {
@@ -113,7 +140,7 @@ void fdevent_context_poll::Loop() {
         DLOG(FDEVENT) << "--- --- waiting for events";
         pollfds.clear();
         for (const auto& [fd, fde] : this->installed_fdevents_) {
-            adb_pollfd pfd;
+            adb_pollfd pfd{};
             pfd.fd = fd;
             pfd.events = 0;
             if (fde.state & FDE_READ) {
@@ -143,7 +170,7 @@ void fdevent_context_poll::Loop() {
             timeout_ms = timeout->count();
         }
 
-        int ret = adb_poll(pollfds.data(), pollfds.size(), timeout_ms);
+        int ret = poll_fds(pollfds, timeout_ms);
         if (ret == -1) {
             PLOG(ERROR) << "poll(), ret = " << ret;
             return;
@@ -170,13 +197,12 @@ void fdevent_context_poll::Loop() {
             }
 #endif
 
-            auto it = this->installed_fdevents_.find(pollfd.fd);
-            CHECK(it != this->installed_fdevents_.end());
-            fdevent* fde = &it->second;
+            CHECK(this->installed_fdevents_.contains(pollfd.fd));
+            fdevent& fde = this->installed_fdevents_[pollfd.fd];
 
             if (events == 0) {
-                if (fde->timeout) {
-                    auto deadline = fde->last_active + *fde->timeout;
+                if (fde.timeout) {
+                    auto deadline = fde.last_active + *fde.timeout;
                     if (deadline < post_poll) {
                         events |= FDE_TIMEOUT;
                     }
@@ -186,8 +212,8 @@ void fdevent_context_poll::Loop() {
             if (events != 0) {
                 DLOG(FDEVENT) << android::base::StringPrintf("%s got events %x",
                                                              dump_fde(fde).c_str(), events);
-                poll_events.push_back({fde, events});
-                fde->last_active = post_poll;
+                poll_events.push_back(fdevent_event(fde, events));
+                fde.last_active = post_poll;
             }
         }
         this->HandleEvents(poll_events);
@@ -203,7 +229,7 @@ size_t fdevent_context_poll::InstalledCount() {
 }
 
 void fdevent_context_poll::Interrupt() {
-    int rc = adb_write(this->interrupt_fd_, "", 1);
+    int rc = WriteFd(this->interrupt_fd_, std::string_view("\0", 1));
 
     // It's possible that we get EAGAIN here, if lots of notifications came in while handling.
     if (rc == 0) {

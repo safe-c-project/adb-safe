@@ -25,13 +25,14 @@
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include <android-base/macros.h>
@@ -40,6 +41,7 @@
 
 #include "adb.h"
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 #include "types.h"
 
 // Even though the feature set is used as a set, we only have a dozen or two
@@ -66,50 +68,52 @@ bool CanUseFeature(const FeatureSet& feature_set, const std::string& feature);
 
 // Do not use any of [:;=,] in feature strings, they have special meaning
 // in the connection banner.
-extern const char* const kFeatureShell2;
+inline constexpr char kFeatureShell2[] = "shell_v2";
 // The 'cmd' command is available
-extern const char* const kFeatureCmd;
-extern const char* const kFeatureStat2;
-extern const char* const kFeatureLs2;
+inline constexpr char kFeatureCmd[] = "cmd";
+inline constexpr char kFeatureStat2[] = "stat_v2";
+inline constexpr char kFeatureLs2[] = "ls_v2";
 // The server is running with libusb enabled.
-extern const char* const kFeatureLibusb;
+inline constexpr char kFeatureLibusb[] = "libusb";
 // adbd supports `push --sync`.
-extern const char* const kFeaturePushSync;
+inline constexpr char kFeaturePushSync[] = "push_sync";
 // adbd supports installing .apex packages.
-extern const char* const kFeatureApex;
+inline constexpr char kFeatureApex[] = "apex";
 // adbd has b/110953234 fixed.
-extern const char* const kFeatureFixedPushMkdir;
+inline constexpr char kFeatureFixedPushMkdir[] = "fixed_push_mkdir";
 // adbd supports android binder bridge (abb) in interactive mode using shell protocol.
-extern const char* const kFeatureAbb;
+inline constexpr char kFeatureAbb[] = "abb";
 // adbd supports abb using raw pipe.
-extern const char* const kFeatureAbbExec;
+inline constexpr char kFeatureAbbExec[] = "abb_exec";
 // adbd properly updates symlink timestamps on push.
-extern const char* const kFeatureFixedPushSymlinkTimestamp;
+inline constexpr char kFeatureFixedPushSymlinkTimestamp[] = "fixed_push_symlink_timestamp";
 // Implement `adb remount` via shelling out to /system/bin/remount.
-extern const char* const kFeatureRemountShell;
+inline constexpr char kFeatureRemountShell[] = "remount_shell";
 // adbd supports `track-app` service reporting debuggable/profileable apps.
-extern const char* const kFeatureTrackApp;
+inline constexpr char kFeatureTrackApp[] = "track_app";
 // adbd supports version 2 of send/recv.
-extern const char* const kFeatureSendRecv2;
+inline constexpr char kFeatureSendRecv2[] = "sendrecv_v2";
 // adbd supports brotli for send/recv v2.
-extern const char* const kFeatureSendRecv2Brotli;
+inline constexpr char kFeatureSendRecv2Brotli[] = "sendrecv_v2_brotli";
 // adbd supports LZ4 for send/recv v2.
-extern const char* const kFeatureSendRecv2LZ4;
+inline constexpr char kFeatureSendRecv2LZ4[] = "sendrecv_v2_lz4";
 // adbd supports Zstd for send/recv v2.
-extern const char* const kFeatureSendRecv2Zstd;
+inline constexpr char kFeatureSendRecv2Zstd[] = "sendrecv_v2_zstd";
 // adbd supports dry-run send for send/recv v2.
-extern const char* const kFeatureSendRecv2DryRunSend;
+inline constexpr char kFeatureSendRecv2DryRunSend[] = "sendrecv_v2_dry_run_send";
 // adbd supports delayed acks.
-extern const char* const kFeatureDelayedAck;
+inline constexpr char kFeatureDelayedAck[] = "delayed_ack";
 // adbd supports `dev-raw` service
-extern const char* const kFeatureDevRaw;
+inline constexpr char kFeatureDevRaw[] = "devraw";
 // support for `auto-setup-adb-over-wifi`, allowing pairing from USB without user intervention.
-extern const char* const kFeatureAutoSetupAdbOverWifi;
+inline constexpr char kFeatureAutoSetupAdbOverWifi[] = "auto_setup_adb_over_wifi";
 
-TransportId NextTransportId();
+__unsafe TransportId NextTransportId();
 
 // Abstraction for a non-blocking packet transport.
-struct Connection {
+// Marked an owner for -fsafe-cxx: its one borrow, transport_, points back at the atransport
+// that owns it, and a parameter of a type holding a borrow is refused even in trusted code.
+struct ADB_OWNER Connection {
     Connection() = default;
     virtual ~Connection() = default;
 
@@ -138,9 +142,9 @@ struct Connection {
         return false;
     }
 
-    std::string Serial() const;
+    __unsafe std::string Serial() const;
 
-    atransport* transport_ = nullptr;
+    UncheckedPtr<atransport> transport_;
 
     static std::unique_ptr<Connection> FromFd(unique_fd fd);
 
@@ -176,36 +180,51 @@ struct BlockingConnection {
     virtual uint64_t MaxSpeedMbps() { return 0; }
 };
 
-struct BlockingConnectionAdapter : public Connection {
-    explicit BlockingConnectionAdapter(std::unique_ptr<BlockingConnection> connection);
+// Trusted: owns the read and write std::threads (not on the checked list) and joins them in Stop().
+// They are in State, with the lock and what it guards. State is defined here and not in transport.cpp
+// because of safe-c-asks/01-pimpl-link-error.cpp.
+struct ADB_OWNER BlockingConnectionAdapter final : public Connection {
+    __unsafe explicit BlockingConnectionAdapter(std::unique_ptr<BlockingConnection> connection);
+    BlockingConnectionAdapter(const BlockingConnectionAdapter&) = delete;
+    BlockingConnectionAdapter& operator=(const BlockingConnectionAdapter&) = delete;
 
-    virtual ~BlockingConnectionAdapter();
+    __unsafe virtual ~BlockingConnectionAdapter();
 
-    virtual bool Write(std::unique_ptr<apacket> packet) override final;
+    __unsafe virtual bool Write(std::unique_ptr<apacket> packet) override final;
 
-    virtual bool Start() override final;
-    virtual void Stop() override final;
-    virtual bool DoTlsHandshake(RSA* key, std::string* auth_key) override final;
+    __unsafe virtual bool Start() override final;
+    __unsafe virtual void Stop() override final;
+    __unsafe virtual bool DoTlsHandshake(RSA* key, std::string* auth_key) override final;
 
-    virtual void Reset() override final;
+    __unsafe virtual void Reset() override final;
 
-    virtual uint64_t NegotiatedSpeedMbps() override { return underlying_->NegotiatedSpeedMbps(); }
-    virtual uint64_t MaxSpeedMbps() override { return underlying_->MaxSpeedMbps(); }
+    __unsafe virtual uint64_t NegotiatedSpeedMbps() override;
+    __unsafe virtual uint64_t MaxSpeedMbps() override;
 
   private:
-    void StartReadThread() REQUIRES(mutex_);
-    bool started_ GUARDED_BY(mutex_) = false;
-    bool stopped_ GUARDED_BY(mutex_) = false;
+    struct __unsafe State {
+        explicit State(std::unique_ptr<BlockingConnection> connection)
+            : underlying_(std::move(connection)) {}
 
-    std::unique_ptr<BlockingConnection> underlying_;
-    std::thread read_thread_ GUARDED_BY(mutex_);
-    std::thread write_thread_ GUARDED_BY(mutex_);
+        bool started_ GUARDED_BY(mutex_) = false;
+        bool stopped_ GUARDED_BY(mutex_) = false;
 
-    std::deque<std::unique_ptr<apacket>> write_queue_ GUARDED_BY(mutex_);
-    std::mutex mutex_;
-    std::condition_variable cv_;
+        const std::unique_ptr<BlockingConnection> underlying_;
+        std::thread read_thread_ GUARDED_BY(mutex_);
+        std::thread write_thread_ GUARDED_BY(mutex_);
 
-    std::once_flag error_flag_;
+        std::deque<std::unique_ptr<apacket>> write_queue_ GUARDED_BY(mutex_);
+        std::mutex mutex_;
+        std::condition_variable cv_;
+
+        std::once_flag error_flag_;
+    };
+
+    // Call with state_->mutex_ held.
+    __unsafe void StartReadThread();
+    __unsafe std::unique_ptr<apacket> NextWrite();
+
+    State* state_ = nullptr;
 };
 
 struct FdConnection : public BlockingConnection {
@@ -214,17 +233,20 @@ struct FdConnection : public BlockingConnection {
 
     bool Read(apacket* packet) override final;
     bool Write(apacket* packet) override final;
-    bool DoTlsHandshake(RSA* key, std::string* auth_key) override final;
+    // OpenSSL and setsockopt glue: raw key and timeval pointers.
+    __unsafe bool DoTlsHandshake(RSA* key, std::string* auth_key) override final;
 
     void Close() override;
     virtual void Reset() override final { Close(); }
 
   private:
-    bool DispatchRead(void* buf, size_t len);
-    bool DispatchWrite(void* buf, size_t len);
+    // ReadFdExactly/WriteFdExactly and TlsConnection take a pointer and a length.
+    __unsafe bool DispatchRead(std::span<char> buf);
+    __unsafe bool DispatchWrite(std::span<const char> buf);
 
     unique_fd fd_;
-    std::unique_ptr<adb::tls::TlsConnection> tls_;
+    // Null until a TLS handshake succeeds.
+    std::unique_ptr<adb::tls::TlsConnection> ADB_NULLABLE tls_;
 };
 
 // Waits for a transport's connection to be not pending. This is a separate
@@ -239,16 +261,18 @@ class ConnectionWaitable {
     // atransport, or the specified timeout has elapsed. Can be called from any
     // thread.
     //
-    // Returns true if the CNXN packet was received in a timely fashion, false
-    // otherwise.
-    bool WaitForConnection(std::chrono::milliseconds timeout);
+    // Returns the transport's state as it was when the connection was
+    // established if the CNXN packet was received in a timely fashion, nullopt
+    // otherwise. The transport itself may be gone by the time the wait returns.
+    std::optional<ConnectionState> WaitForConnection(std::chrono::milliseconds timeout);
 
     // Can be called from any thread when the connection stops being pending.
     // Only the first invocation will be acknowledged, the rest will be no-ops.
-    void SetConnectionEstablished(bool success);
+    void SetConnectionEstablished(bool success, ConnectionState state = kCsAny);
 
   private:
     bool connection_established_ GUARDED_BY(mutex_) = false;
+    ConnectionState state_ GUARDED_BY(mutex_) = kCsAny;
     bool connection_established_ready_ GUARDED_BY(mutex_) = false;
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -266,6 +290,31 @@ enum class ReconnectResult {
 struct usb_handle;
 #endif
 
+// The one piece of atransport that several threads touch: the reconnect thread swaps the
+// connection while the main thread and the transport threads read it. Keeping the lock here, not
+// in atransport, leaves the rest of atransport confined to the main thread.
+//
+// Trusted: the threads share the Connection itself, whose methods are written for that, and the
+// checker cannot see it. The lock and the pointer are in State, which no checked code can reach.
+class ADB_OWNER ConnectionSlot {
+  public:
+    __unsafe ConnectionSlot();
+    ConnectionSlot(const ConnectionSlot&) = delete;
+    ConnectionSlot& operator=(const ConnectionSlot&) = delete;
+    __unsafe ~ConnectionSlot();
+
+    // Null until the first set.
+    __unsafe std::shared_ptr<Connection> ADB_NULLABLE get() const;
+    __unsafe void set(std::shared_ptr<Connection> connection);
+
+  private:
+    struct __unsafe State {
+        std::mutex mutex_;
+        std::shared_ptr<Connection> connection_ GUARDED_BY(mutex_);
+    };
+    State* state_ = nullptr;
+};
+
 class atransport : public enable_weak_from_this<atransport> {
   public:
     // TODO(danalbert): We expose waaaaaaay too much stuff because this was
@@ -280,18 +329,13 @@ class atransport : public enable_weak_from_this<atransport> {
           type(t),
           kicked_(false),
           connection_state_(state),
-          connection_(nullptr),
           reconnect_(std::move(reconnect)) {
-#if ADB_HOST
-        connection_waitable_ = std::make_shared<ConnectionWaitable>();
-#endif
-
         // Initialize protocol to min version for compatibility with older versions.
         // Version will be updated post-connect.
         protocol_version = A_VERSION_MIN;
         max_payload = MAX_PAYLOAD;
     }
-    atransport(TransportType t, ConnectionState state = kCsOffline)
+    __unsafe atransport(TransportType t, ConnectionState state = kCsOffline)
         : atransport(t, [](atransport*) { return ReconnectResult::Abort; }, state) {}
     ~atransport();
 
@@ -305,24 +349,21 @@ class atransport : public enable_weak_from_this<atransport> {
     void SetConnectionState(ConnectionState state);
 
     void SetConnection(std::shared_ptr<Connection> connection);
-    std::shared_ptr<Connection> connection() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return connection_;
-    }
+    std::shared_ptr<Connection> ADB_NULLABLE connection() { return connection_.get(); }
 
     bool HandleRead(std::unique_ptr<apacket> p);
     void HandleError(const std::string& error);
 
 #if ADB_HOST
     void SetUsbHandle(usb_handle* h) { usb_handle_ = h; }
-    usb_handle* GetUsbHandle() { return usb_handle_; }
+    __unsafe usb_handle* GetUsbHandle() ADB_LIFETIMEBOUND { return usb_handle_.get(); }
 
     // Interface for management/filter on forward:reverse: configuration.
     void UpdateReverseConfig(std::string_view service_addr);
     bool IsReverseConfigured(const std::string& local_addr);
 #endif
 
-    const TransportId id;
+    const TransportId id = 0;
 
     bool online = false;
     TransportType type = kTransportAny;
@@ -378,9 +419,10 @@ class atransport : public enable_weak_from_this<atransport> {
     // Loads the transport's feature set from the given string.
     void SetFeatures(const std::string& features_string);
 
-    void AddDisconnect(adisconnect* disconnect);
-    void RemoveDisconnect(adisconnect* disconnect);
-    void RunDisconnects();
+    // adisconnect is a C callback record the caller owns; the list holds raw pointers to them.
+    __unsafe void AddDisconnect(adisconnect* disconnect);
+    __unsafe void RemoveDisconnect(adisconnect* disconnect);
+    __unsafe void RunDisconnects();
 
 #if ADB_HOST
     bool Attach(std::string* error);
@@ -411,7 +453,9 @@ class atransport : public enable_weak_from_this<atransport> {
     std::shared_ptr<ConnectionWaitable> connection_waitable() { return connection_waitable_; }
 
     // Attempts to reconnect with the underlying Connection.
-    ReconnectResult Reconnect();
+    __unsafe ReconnectResult Reconnect();
+
+    void SetReconnect(ReconnectCallback reconnect) { reconnect_ = std::move(reconnect); }
 #endif
 
   private:
@@ -420,11 +464,13 @@ class atransport : public enable_weak_from_this<atransport> {
     // A set of features transmitted in the banner with the initial connection.
     // This is stored in the banner as 'features=feature0,feature1,etc'.
     FeatureSet features_;
-    int protocol_version;
-    size_t max_payload;
+    // Atomic: update_version writes them on the main thread (CNXN) while the read thread
+    // checks each header against max_payload (check_header).
+    std::atomic<int> protocol_version;
+    std::atomic<size_t> max_payload;
 
     // A list of adisconnect callbacks called when the transport is kicked.
-    std::list<adisconnect*> disconnects_;
+    std::list<UncheckedPtr<adisconnect>> disconnects_;
 
     std::atomic<ConnectionState> connection_state_;
 #if ADB_HOST
@@ -434,21 +480,21 @@ class atransport : public enable_weak_from_this<atransport> {
 #if ADB_HOST
     // A sharable object that can be used to wait for the atransport's
     // connection to be established.
-    std::shared_ptr<ConnectionWaitable> connection_waitable_;
+    std::shared_ptr<ConnectionWaitable> connection_waitable_ =
+            std::make_shared<ConnectionWaitable>();
 #endif
 
-    // The underlying connection object.
-    std::shared_ptr<Connection> connection_ GUARDED_BY(mutex_);
+    // The underlying connection object. Its own lock: the reconnect thread swaps it in
+    // (init_socket_transport_tcp) while the main thread and the transport threads read it.
+    ConnectionSlot connection_;
 
 #if ADB_HOST
     // USB handle for the connection, if available.
-    usb_handle* usb_handle_ = nullptr;
+    UncheckedPtr<usb_handle> usb_handle_;
 #endif
 
     // A callback that will be invoked when the atransport needs to reconnect.
     ReconnectCallback reconnect_;
-
-    std::mutex mutex_;
 
     bool delayed_ack_ = false;
 
@@ -456,17 +502,17 @@ class atransport : public enable_weak_from_this<atransport> {
     // Track remote addresses against local addresses (configured)
     // through `adb reverse` commands.
     // Access constrained to primary thread by virtue of check_main_thread().
-    std::unordered_map<std::string, std::string> reverse_forwards_;
+    std::map<std::string, std::string> reverse_forwards_;
 #endif
 
     DISALLOW_COPY_AND_ASSIGN(atransport);
 };
 
 // --one-device command line parameter is eventually put here.
-void transport_set_one_device(const char* adb_one_device);
+__unsafe void transport_set_one_device(const char* adb_one_device);
 
 // Returns one device owned by this server of nullptr if all devices belong to server.
-const char* transport_get_one_device();
+__unsafe const char* transport_get_one_device();
 
 // Returns true if the adb server owns all devices, or `serial`.
 bool transport_server_owns_device(std::string_view serial);
@@ -484,7 +530,8 @@ bool transport_server_owns_device(std::string_view dev_path, std::string_view se
  */
 atransport* acquire_one_transport(TransportType type, const char* transport_name,
                                   TransportId transport_id, bool* is_ambiguous,
-                                  std::string* error_out, bool accept_any_state = false);
+                                  std::string* error_out, bool accept_any_state = false,
+                                  ConnectionState* state_out = nullptr);
 void kick_transport(atransport* t, bool reset = false);
 void update_transports();
 
@@ -512,7 +559,7 @@ void kick_all_transports_by_auth_key(std::string_view auth_key);
 void register_transport(atransport* transport);
 
 #if ADB_HOST
-void init_usb_transport(atransport* t, usb_handle* usb);
+__unsafe void init_usb_transport(atransport* t, usb_handle* usb);
 
 void register_libusb_transport(std::shared_ptr<Connection> connection, const char* transport_name,
                                const char* devpath, unsigned writable);

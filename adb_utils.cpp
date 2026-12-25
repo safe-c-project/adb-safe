@@ -24,6 +24,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include <android-base/file.h>
@@ -64,6 +66,7 @@ void close_stdin() {
     unix_close(fd);
 }
 
+// Trusted: getcwd allocates the string it returns; it is copied and freed here.
 bool getcwd(std::string* s) {
   char* cwd = getcwd(nullptr, 0);
   if (cwd != nullptr) *s = cwd;
@@ -71,9 +74,15 @@ bool getcwd(std::string* s) {
   return (cwd != nullptr);
 }
 
+std::optional<struct stat> stat_path(const std::string& path) {
+    struct stat sb;
+    if (stat(path.c_str(), &sb) == -1) return std::nullopt;
+    return sb;
+}
+
 bool directory_exists(const std::string& path) {
-  struct stat sb;
-  return stat(path.c_str(), &sb) != -1 && S_ISDIR(sb.st_mode);
+  std::optional<struct stat> sb = stat_path(path);
+  return sb && S_ISDIR(sb->st_mode);
 }
 
 std::string escape_arg(const std::string& s) {
@@ -119,8 +128,7 @@ bool mkdirs(const std::string& path) {
   //   components.
 
   // If path points to a symlink to a directory, that's fine.
-  struct stat sb;
-  if (stat(path.c_str(), &sb) != -1 && S_ISDIR(sb.st_mode)) {
+  if (directory_exists(path)) {
     return true;
   }
 
@@ -156,24 +164,21 @@ bool mkdirs(const std::string& path) {
   return true;
 }
 
-std::string dump_hex(const void* data, size_t byte_count) {
+std::string dump_hex(std::span<const char> data) {
     size_t truncate_len = 16;
     bool truncated = false;
-    if (byte_count > truncate_len) {
-        byte_count = truncate_len;
+    if (data.size() > truncate_len) {
+        data = data.first(truncate_len);
         truncated = true;
     }
 
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
-
     std::string line;
-    for (size_t i = 0; i < byte_count; ++i) {
-        android::base::StringAppendF(&line, "%02x", p[i]);
+    for (const uint8_t byte : data) {
+        line += android::base::StringPrintf("%02x", byte);
     }
     line.push_back(' ');
 
-    for (size_t i = 0; i < byte_count; ++i) {
-        int ch = p[i];
+    for (const uint8_t ch : data) {
         line.push_back(isprint(ch) ? ch : '.');
     }
 
@@ -184,56 +189,52 @@ std::string dump_hex(const void* data, size_t byte_count) {
     return line;
 }
 
-std::string dump_header(const amessage* msg) {
-    unsigned command = msg->command;
-    int len = msg->data_length;
-    char cmd[9];
-    char arg0[12], arg1[12];
-    int n;
-
-    for (n = 0; n < 4; n++) {
-        int b = (command >> (n * 8)) & 255;
-        if (b < 32 || b >= 127) break;
-        cmd[n] = (char)b;
-    }
-    if (n == 4) {
-        cmd[4] = 0;
-    } else {
-        // There is some non-ASCII name in the command, so dump the hexadecimal value instead
-        snprintf(cmd, sizeof cmd, "%08x", command);
-    }
-
-    if (msg->arg0 < 256U)
-        snprintf(arg0, sizeof arg0, "%d", msg->arg0);
-    else
-        snprintf(arg0, sizeof arg0, "0x%x", msg->arg0);
-
-    if (msg->arg1 < 256U)
-        snprintf(arg1, sizeof arg1, "%d", msg->arg1);
-    else
-        snprintf(arg1, sizeof arg1, "0x%x", msg->arg1);
-
-    return android::base::StringPrintf("[%s] arg0=%s arg1=%s (len=%d) ", cmd, arg0, arg1, len);
+static std::string dump_arg(uint32_t arg) {
+    return arg < 256U ? android::base::StringPrintf("%d", arg)
+                      : android::base::StringPrintf("0x%x", arg);
 }
 
-std::string dump_packet(const char* name, const char* func, const apacket* p) {
-    std::string result = name;
+std::string dump_header(const amessage& msg) {
+    std::string cmd;
+    for (int n = 0; n < 4; n++) {
+        int b = (msg.command >> (n * 8)) & 255;
+        if (b < 32 || b >= 127) break;
+        cmd.push_back((char)b);
+    }
+    if (cmd.size() != 4) {
+        // There is some non-ASCII name in the command, so dump the hexadecimal value instead
+        cmd = android::base::StringPrintf("%08x", msg.command);
+    }
+
+    return android::base::StringPrintf("[%s] arg0=%s arg1=%s (len=%d) ", cmd.c_str(),
+                                       dump_arg(msg.arg0).c_str(), dump_arg(msg.arg1).c_str(),
+                                       static_cast<int>(msg.data_length));
+}
+
+std::string dump_packet(std::string_view name, std::string_view func, const apacket& p) {
+    std::string result(name);
     result += ": ";
     result += func;
     result += ": ";
-    result += dump_header(&p->msg);
-    result += dump_hex(p->payload.data(), p->payload.size());
+    result += dump_header(p.msg);
+    result += dump_hex(p.payload.bytes());
     return result;
 }
 
-std::string perror_str(const char* msg) {
-    return android::base::StringPrintf("%s: %s", msg, strerror(errno));
+// Trusted: strerror returns a C string, which is copied before anything else can change it.
+std::string errno_str(int error) {
+    return strerror(error);
+}
+
+std::string perror_str(std::string_view msg) {
+    const std::string error = errno_str();
+    return std::string(msg) + ": " + error;
 }
 
 #if !defined(_WIN32)
 // Windows version provided in sysdeps_win32.cpp
 bool set_file_block_mode(borrowed_fd fd, bool block) {
-    int flags = fcntl(fd.get(), F_GETFL, 0);
+    int flags = fcntl(fd.get(), F_GETFL);
     if (flags == -1) {
         PLOG(ERROR) << "failed to fcntl(F_GETFL) for fd " << fd.get();
         return false;
@@ -247,28 +248,64 @@ bool set_file_block_mode(borrowed_fd fd, bool block) {
 }
 #endif
 
+// The port in "tcp:<port>".
+static std::optional<int> parse_tcp_port(const std::string& spec) {
+    return parse_int(spec.substr(4));
+}
+
 bool forward_targets_are_valid(const std::string& source, const std::string& dest,
                                std::string* error) {
     if (android::base::StartsWith(source, "tcp:")) {
         // The source port may be 0 to allow the system to select an open port.
-        int port;
-        if (!android::base::ParseInt(&source[4], &port) || port < 0) {
-            *error = android::base::StringPrintf("Invalid source port: '%s'", &source[4]);
+        std::optional<int> port = parse_tcp_port(source);
+        if (!port || *port < 0) {
+            *error = android::base::StringPrintf("Invalid source port: '%s'", source.substr(4).c_str());
             return false;
         }
     }
 
     if (android::base::StartsWith(dest, "tcp:")) {
         // The destination port must be > 0.
-        int port;
-        if (!android::base::ParseInt(&dest[4], &port) || port <= 0) {
-            *error = android::base::StringPrintf("Invalid destination port: '%s'", &dest[4]);
+        std::optional<int> port = parse_tcp_port(dest);
+        if (!port || *port <= 0) {
+            *error = android::base::StringPrintf("Invalid destination port: '%s'", dest.substr(4).c_str());
             return false;
         }
     }
 
     return true;
 }
+
+std::optional<std::string> get_env(const char* name) {
+    const char* value = getenv(name);
+    if (value == nullptr) return std::nullopt;
+    return value;
+}
+
+std::optional<int> parse_int(const std::string& s) {
+    int value;
+    if (!android::base::ParseInt(s, &value)) return std::nullopt;
+    return value;
+}
+
+#if !defined(_WIN32)
+// The home directory in the password database. Trusted: getpwuid_r fills |pwent| with pointers into
+// |buf|, and pw_dir is copied out before either goes away.
+__unsafe static std::optional<std::string> passwd_homedir() {
+    struct passwd pwent;
+    struct passwd* result;
+    int pwent_max = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if (pwent_max == -1) {
+        pwent_max = 1024;
+    }
+    std::vector<char> buf(pwent_max);
+    int rc = getpwuid_r(getuid(), &pwent, buf.data(), buf.size(), &result);
+    if (rc == 0 && result) {
+        return result->pw_dir;
+    }
+    return std::nullopt;
+}
+#endif
 
 std::string adb_get_homedir_path() {
 #ifdef _WIN32
@@ -285,20 +322,12 @@ std::string adb_get_homedir_path() {
     }
     return home_str;
 #else
-    if (const char* const home = getenv("HOME")) {
-        return home;
+    if (std::optional<std::string> home = get_env("HOME")) {
+        return std::move(*home);
     }
 
-    struct passwd pwent;
-    struct passwd* result;
-    int pwent_max = sysconf(_SC_GETPW_R_SIZE_MAX);
-    if (pwent_max == -1) {
-        pwent_max = 1024;
-    }
-    std::vector<char> buf(pwent_max);
-    int rc = getpwuid_r(getuid(), &pwent, buf.data(), buf.size(), &result);
-    if (rc == 0 && result) {
-        return result->pw_dir;
+    if (std::optional<std::string> dir = passwd_homedir()) {
+        return std::move(*dir);
     }
 
     LOG(FATAL) << "failed to get user home directory";
@@ -309,8 +338,7 @@ std::string adb_get_homedir_path() {
 std::string adb_get_android_dir_path() {
     std::string user_dir = adb_get_homedir_path();
     std::string android_dir = user_dir + OS_PATH_SEPARATOR + ".android";
-    struct stat buf;
-    if (stat(android_dir.c_str(), &buf) == -1) {
+    if (!stat_path(android_dir)) {
         if (adb_mkdir(android_dir, 0750) == -1 && errno != EEXIST) {
             PLOG(FATAL) << "Cannot mkdir '" << android_dir << "'";
         }
@@ -318,10 +346,13 @@ std::string adb_get_android_dir_path() {
     return android_dir;
 }
 
+#if !defined(_WIN32)
+__unsafe static uid_t current_uid() { return getuid(); }
+#endif
+
 std::string GetLogFilePath() {
     // https://issuetracker.google.com/112588493
-    const char* path = getenv("ANDROID_ADB_LOG_PATH");
-    if (path) return path;
+    if (std::optional<std::string> path = get_env("ANDROID_ADB_LOG_PATH")) return std::move(*path);
 
 #if defined(_WIN32)
     const char log_name[] = "adb.log";
@@ -342,8 +373,7 @@ std::string GetLogFilePath() {
 
     return temp_path_utf8 + log_name;
 #else
-    const char* tmp_dir = getenv("TMPDIR");
-    if (tmp_dir == nullptr) tmp_dir = "/tmp";
-    return android::base::StringPrintf("%s/adb.%u.log", tmp_dir, getuid());
+    const std::string tmp_dir = get_env("TMPDIR").value_or(std::string("/tmp"));
+    return android::base::StringPrintf("%s/adb.%u.log", tmp_dir.c_str(), current_uid());
 #endif
 }

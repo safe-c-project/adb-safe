@@ -78,14 +78,14 @@ static ServiceInfoState update_to_state(const AdbMdnsUpdate update) {
 // Convert libadbmdns raw ipv4 to ADB format
 static IPv4Address rawIpv4ToIPv4(const uint8_t* raw) {
     IPv4Address ip{};
-    memcpy(ip.bytes, raw, sizeof(IPv4Address::bytes));
+    memcpy(ip.bytes.data(), raw, sizeof(IPv4Address::bytes));
     return ip;
 }
 
 // Convert libadbmdns raw ipv6 to ADB format
 static IPv6Address rawIpv6ToIPv6(const uint8_t* raw) {
     IPv6Address ip{};
-    memcpy(ip.bytes, raw, sizeof(IPv6Address::bytes));
+    memcpy(ip.bytes.data(), raw, sizeof(IPv6Address::bytes));
     return ip;
 }
 

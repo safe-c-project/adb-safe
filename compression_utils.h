@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <memory>
 #include <span>
+#include <string>
 
 #include <android-base/logging.h>
 
@@ -27,6 +28,7 @@
 #include <lz4frame.h>
 #include <zstd.h>
 
+#include "safe_cxx.h"
 #include "types.h"
 
 enum class DecodeResult {
@@ -43,6 +45,31 @@ enum class EncodeResult {
     MoreOutput,
 };
 
+// How far one call into a compression library got.
+struct CodecStep {
+    size_t result = 0;  // what the library returned
+    size_t consumed = 0;
+    size_t produced = 0;
+};
+
+// The caller's output buffer. Trusted: it must outlive the decoder it is given to, as must the
+// decoder the spans that Decode hands out, which are parts of the buffer.
+class ADB_OWNER OutputBuffer {
+  public:
+    __unsafe explicit OutputBuffer(std::span<char> bytes)
+        : data_(bytes.data()), size_(bytes.size()) {}
+    OutputBuffer(const OutputBuffer&) = delete;
+    OutputBuffer& operator=(const OutputBuffer&) = delete;
+
+    __unsafe std::span<char> bytes() ADB_LIFETIMEBOUND { return {data_.get(), size_}; }
+    // *output = the first |len| bytes.
+    __unsafe void set_front(std::span<char>* output, size_t len) { *output = bytes().first(len); }
+
+  private:
+    UncheckedPtr<char> data_;
+    size_t size_ = 0;
+};
+
 struct Decoder {
     void Append(Block&& block) { input_buffer_.append(std::move(block)); }
     bool Finish() {
@@ -57,12 +84,12 @@ struct Decoder {
     virtual DecodeResult Decode(std::span<char>* output) = 0;
 
   protected:
-    Decoder(std::span<char> output_buffer) : output_buffer_(output_buffer) {}
+    __unsafe explicit Decoder(std::span<char> output_buffer) : output_buffer_(output_buffer) {}
     ~Decoder() = default;
 
     bool finished_ = false;
     IOVector input_buffer_;
-    std::span<char> output_buffer_;
+    OutputBuffer output_buffer_;
 };
 
 struct Encoder {
@@ -82,24 +109,32 @@ struct Encoder {
     explicit Encoder(size_t output_block_size) : output_block_size_(output_block_size) {}
     ~Encoder() = default;
 
-    const size_t output_block_size_;
+    const size_t output_block_size_ = 0;
     bool finished_ = false;
     IOVector input_buffer_;
 };
 
+// Moves bytes from the front of |input| into |output| until one of them runs out, and returns how
+// many.
+inline size_t copy_front(IOVector& input, std::span<char> output) {
+    size_t copied = 0;
+    while (copied < output.size() && !input.empty()) {
+        const std::span<const char> front = input.front();
+        const size_t len = std::min(output.size() - copied, front.size());
+        copy_bytes(output.subspan(copied), front.first(len));
+        copied += len;
+        input.drop_front(len);
+    }
+    return copied;
+}
+
 struct NullDecoder final : public Decoder {
-    explicit NullDecoder(std::span<char> output_buffer) : Decoder(output_buffer) {}
+    __unsafe explicit NullDecoder(std::span<char> output_buffer)
+        : Decoder(output_buffer) {}
 
     DecodeResult Decode(std::span<char>* output) final {
-        size_t available_out = output_buffer_.size();
-        void* p = output_buffer_.data();
-        while (available_out > 0 && !input_buffer_.empty()) {
-            size_t len = std::min(available_out, input_buffer_.front_size());
-            p = mempcpy(p, input_buffer_.front_data(), len);
-            available_out -= len;
-            input_buffer_.drop_front(len);
-        }
-        *output = std::span(output_buffer_.data(), static_cast<char*>(p));
+        const size_t copied = copy_front(input_buffer_, output_buffer_.bytes());
+        output_buffer_.set_front(output, copied);
         if (input_buffer_.empty()) {
             return finished_ ? DecodeResult::Done : DecodeResult::NeedInput;
         }
@@ -113,18 +148,8 @@ struct NullEncoder final : public Encoder {
     EncodeResult Encode(Block* output) final {
         output->clear();
         output->resize(output_block_size_);
-
-        size_t available_out = output->size();
-        void* p = output->data();
-
-        while (available_out > 0 && !input_buffer_.empty()) {
-            size_t len = std::min(available_out, input_buffer_.front_size());
-            p = mempcpy(p, input_buffer_.front_data(), len);
-            available_out -= len;
-            input_buffer_.drop_front(len);
-        }
-
-        output->resize(output->size() - available_out);
+        const size_t copied = copy_front(input_buffer_, output->bytes());
+        output->resize(copied);
 
         if (input_buffer_.empty()) {
             return finished_ ? EncodeResult::Done : EncodeResult::NeedInput;
@@ -134,28 +159,17 @@ struct NullEncoder final : public Encoder {
 };
 
 struct BrotliDecoder final : public Decoder {
-    explicit BrotliDecoder(std::span<char> output_buffer)
+    __unsafe explicit BrotliDecoder(std::span<char> output_buffer)
         : Decoder(output_buffer),
           decoder_(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr),
                    BrotliDecoderDestroyInstance) {}
 
     DecodeResult Decode(std::span<char>* output) final {
-        size_t available_in = input_buffer_.front_size();
-        const uint8_t* next_in = reinterpret_cast<const uint8_t*>(input_buffer_.front_data());
+        const CodecStep step = Step(decoder_.get(), input_buffer_.front(), output_buffer_.bytes());
+        input_buffer_.drop_front(step.consumed);
+        output_buffer_.set_front(output, step.produced);
 
-        size_t available_out = output_buffer_.size();
-        uint8_t* next_out = reinterpret_cast<uint8_t*>(output_buffer_.data());
-
-        BrotliDecoderResult r = BrotliDecoderDecompressStream(
-                decoder_.get(), &available_in, &next_in, &available_out, &next_out, nullptr);
-
-        size_t bytes_consumed = input_buffer_.front_size() - available_in;
-        input_buffer_.drop_front(bytes_consumed);
-
-        size_t bytes_emitted = output_buffer_.size() - available_out;
-        *output = std::span<char>(output_buffer_.data(), bytes_emitted);
-
-        switch (r) {
+        switch (static_cast<BrotliDecoderResult>(step.result)) {
             case BROTLI_DECODER_RESULT_SUCCESS:
                 // We need to wait for ID_DONE from the other end.
                 return finished_ ? DecodeResult::Done : DecodeResult::NeedInput;
@@ -165,18 +179,38 @@ struct BrotliDecoder final : public Decoder {
                 // Brotli guarantees as one of its invariants that if it returns NEEDS_MORE_INPUT,
                 // it will consume the entire input buffer passed in, so we don't have to worry
                 // about bytes left over in the front block with more input remaining.
+                if (finished_) {
+                    // No more input will be appended: the stream was truncated.
+                    if (input_buffer_.empty()) {
+                        LOG(ERROR) << "Brotli stream ended early";
+                        return DecodeResult::Error;
+                    }
+                    return DecodeResult::MoreOutput;
+                }
                 return DecodeResult::NeedInput;
             case BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT:
                 return DecodeResult::MoreOutput;
         }
+        return DecodeResult::Error;
     }
 
   private:
+    __unsafe static CodecStep Step(BrotliDecoderState* state, std::span<const char> in,
+                                    std::span<char> out) {
+        size_t available_in = in.size();
+        const uint8_t* next_in = reinterpret_cast<const uint8_t*>(in.data());
+        size_t available_out = out.size();
+        uint8_t* next_out = reinterpret_cast<uint8_t*>(out.data());
+        BrotliDecoderResult r = BrotliDecoderDecompressStream(
+                state, &available_in, &next_in, &available_out, &next_out, nullptr);
+        return {static_cast<size_t>(r), in.size() - available_in, out.size() - available_out};
+    }
+
     std::unique_ptr<BrotliDecoderState, void (*)(BrotliDecoderState*)> decoder_;
 };
 
 struct BrotliEncoder final : public Encoder {
-    explicit BrotliEncoder(size_t output_block_size)
+    __unsafe explicit BrotliEncoder(size_t output_block_size)
         : Encoder(output_block_size),
           output_block_(output_block_size_),
           output_bytes_left_(output_block_size_),
@@ -189,29 +223,17 @@ struct BrotliEncoder final : public Encoder {
         output->clear();
 
         while (true) {
-            size_t available_in = input_buffer_.front_size();
-            const uint8_t* next_in = reinterpret_cast<const uint8_t*>(input_buffer_.front_data());
-
-            size_t available_out = output_bytes_left_;
-            uint8_t* next_out = reinterpret_cast<uint8_t*>(
-                    output_block_.data() + (output_block_size_ - output_bytes_left_));
-
-            BrotliEncoderOperation op = BROTLI_OPERATION_PROCESS;
-            if (finished_) {
-                op = BROTLI_OPERATION_FINISH;
-            }
-
-            if (!BrotliEncoderCompressStream(encoder_.get(), op, &available_in, &next_in,
-                                             &available_out, &next_out, nullptr)) {
+            const CodecStep step =
+                    Step(encoder_.get(), finished_, input_buffer_.front(),
+                         output_block_.bytes().subspan(output_block_size_ - output_bytes_left_));
+            if (!step.result) {
                 return EncodeResult::Error;
             }
 
-            size_t bytes_consumed = input_buffer_.front_size() - available_in;
-            input_buffer_.drop_front(bytes_consumed);
+            input_buffer_.drop_front(step.consumed);
+            output_bytes_left_ -= step.produced;
 
-            output_bytes_left_ = available_out;
-
-            if (BrotliEncoderIsFinished(encoder_.get())) {
+            if (IsFinished()) {
                 output_block_.resize(output_block_size_ - output_bytes_left_);
                 *output = std::move(output_block_);
                 return EncodeResult::Done;
@@ -227,13 +249,33 @@ struct BrotliEncoder final : public Encoder {
     }
 
   private:
+    __unsafe static CodecStep Step(BrotliEncoderState* state, bool finish, std::span<const char> in,
+                                    std::span<char> out) {
+        size_t available_in = in.size();
+        const uint8_t* next_in = reinterpret_cast<const uint8_t*>(in.data());
+        size_t available_out = out.size();
+        uint8_t* next_out = reinterpret_cast<uint8_t*>(out.data());
+        bool ok = BrotliEncoderCompressStream(
+                state, finish ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_PROCESS,
+                &available_in, &next_in, &available_out, &next_out, nullptr);
+        return {ok, in.size() - available_in, out.size() - available_out};
+    }
+    __unsafe bool IsFinished() const { return BrotliEncoderIsFinished(encoder_.get()); }
+
     Block output_block_;
-    size_t output_bytes_left_;
+    size_t output_bytes_left_ = 0;
     std::unique_ptr<BrotliEncoderState, void (*)(BrotliEncoderState*)> encoder_;
 };
 
+__unsafe inline std::string lz4_error(size_t rc) {
+    return LZ4F_getErrorName(rc);
+}
+__unsafe inline bool lz4_failed(size_t rc) {
+    return LZ4F_isError(rc);
+}
+
 struct LZ4Decoder final : public Decoder {
-    explicit LZ4Decoder(std::span<char> output_buffer)
+    __unsafe explicit LZ4Decoder(std::span<char> output_buffer)
         : Decoder(output_buffer), decoder_(nullptr, nullptr) {
         LZ4F_dctx* dctx;
         if (LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION) != 0) {
@@ -244,22 +286,15 @@ struct LZ4Decoder final : public Decoder {
     }
 
     DecodeResult Decode(std::span<char>* output) final {
-        size_t available_in = input_buffer_.front_size();
-        const char* next_in = input_buffer_.front_data();
-
-        size_t available_out = output_buffer_.size();
-        char* next_out = output_buffer_.data();
-
-        size_t rc = LZ4F_decompress(decoder_.get(), next_out, &available_out, next_in,
-                                    &available_in, nullptr);
-        if (LZ4F_isError(rc)) {
-            LOG(ERROR) << "LZ4F_decompress failed: " << LZ4F_getErrorName(rc);
+        const CodecStep step = Step(decoder_.get(), input_buffer_.front(), output_buffer_.bytes());
+        if (lz4_failed(step.result)) {
+            LOG(ERROR) << "LZ4F_decompress failed: " << lz4_error(step.result);
             return DecodeResult::Error;
         }
 
-        input_buffer_.drop_front(available_in);
+        input_buffer_.drop_front(step.consumed);
 
-        if (rc == 0) {
+        if (step.result == 0) {
             if (!input_buffer_.empty()) {
                 LOG(ERROR) << "LZ4 stream hit end before reading all data";
                 return DecodeResult::Error;
@@ -267,9 +302,14 @@ struct LZ4Decoder final : public Decoder {
             lz4_done_ = true;
         }
 
-        *output = std::span<char>(output_buffer_.data(), available_out);
+        output_buffer_.set_front(output, step.produced);
 
         if (finished_) {
+            // With no input left, a frame that is not done and gives no output never will.
+            if (input_buffer_.empty() && !lz4_done_ && step.produced == 0) {
+                LOG(ERROR) << "LZ4 stream ended early";
+                return DecodeResult::Error;
+            }
             return input_buffer_.empty() && lz4_done_ ? DecodeResult::Done
                                                       : DecodeResult::MoreOutput;
         }
@@ -278,12 +318,21 @@ struct LZ4Decoder final : public Decoder {
     }
 
   private:
+    __unsafe static CodecStep Step(LZ4F_dctx* state, std::span<const char> in,
+                                    std::span<char> out) {
+        size_t available_in = in.size();
+        size_t available_out = out.size();
+        size_t rc = LZ4F_decompress(state, out.data(), &available_out, in.data(),
+                                    &available_in, nullptr);
+        return {rc, available_in, available_out};
+    }
+
     bool lz4_done_ = false;
     std::unique_ptr<LZ4F_dctx, LZ4F_errorCode_t (*)(LZ4F_dctx*)> decoder_;
 };
 
 struct LZ4Encoder final : public Encoder {
-    explicit LZ4Encoder(size_t output_block_size)
+    __unsafe explicit LZ4Encoder(size_t output_block_size)
         : Encoder(output_block_size), encoder_(nullptr, nullptr) {
         LZ4F_cctx* cctx;
         if (LZ4F_createCompressionContext(&cctx, LZ4F_VERSION) != 0) {
@@ -294,7 +343,7 @@ struct LZ4Encoder final : public Encoder {
         Block header(LZ4F_HEADER_SIZE_MAX);
         size_t rc = LZ4F_compressBegin(encoder_.get(), header.data(), header.size(), nullptr);
         if (LZ4F_isError(rc)) {
-            LOG(FATAL) << "LZ4F_compressBegin failed: %s", LZ4F_getErrorName(rc);
+            LOG(FATAL) << "LZ4F_compressBegin failed: " << LZ4F_getErrorName(rc);
         }
         header.resize(rc);
         output_buffer_.append(std::move(header));
@@ -308,7 +357,6 @@ struct LZ4Encoder final : public Encoder {
     // TODO: Switch the output type to IOVector to remove a copy?
     EncodeResult Encode(Block* output) final {
         size_t available_in = input_buffer_.front_size();
-        const char* next_in = input_buffer_.front_data();
 
         // LZ4 makes no guarantees about being able to recover from trying to compress with an
         // insufficiently large output buffer. LZ4F_compressBound tells us how much buffer we
@@ -317,7 +365,7 @@ struct LZ4Encoder final : public Encoder {
 
         // Input size chosen to be a local maximum for LZ4F_compressBound (i.e. the block size).
         constexpr size_t max_input_size = 65536;
-        const size_t encode_block_size = LZ4F_compressBound(max_input_size, nullptr);
+        const size_t encode_block_size = CompressBound(max_input_size);
 
         if (available_in != 0) {
             if (lz4_finalized_) {
@@ -328,22 +376,16 @@ struct LZ4Encoder final : public Encoder {
             available_in = std::min(available_in, max_input_size);
 
             Block encode_block(encode_block_size);
-            size_t available_out = encode_block.capacity();
-            char* next_out = encode_block.data();
-
-            size_t rc = LZ4F_compressUpdate(encoder_.get(), next_out, available_out, next_in,
-                                            available_in, nullptr);
-            if (LZ4F_isError(rc)) {
-                LOG(ERROR) << "LZ4F_compressUpdate failed: " << LZ4F_getErrorName(rc);
+            const size_t rc =
+                    Update(encoder_.get(), input_buffer_.front().first(available_in), encode_block.bytes());
+            if (lz4_failed(rc)) {
+                LOG(ERROR) << "LZ4F_compressUpdate failed: " << lz4_error(rc);
                 return EncodeResult::Error;
             }
 
             input_buffer_.drop_front(available_in);
 
-            available_out -= rc;
-            next_out += rc;
-
-            encode_block.resize(encode_block_size - available_out);
+            encode_block.resize(rc);
             output_buffer_.append(std::move(encode_block));
         }
 
@@ -351,10 +393,9 @@ struct LZ4Encoder final : public Encoder {
             lz4_finalized_ = true;
 
             Block final_block(encode_block_size + 4);
-            size_t rc = LZ4F_compressEnd(encoder_.get(), final_block.data(), final_block.size(),
-                                         nullptr);
-            if (LZ4F_isError(rc)) {
-                LOG(ERROR) << "LZ4F_compressEnd failed: " << LZ4F_getErrorName(rc);
+            const size_t rc = End(encoder_.get(), final_block.bytes());
+            if (lz4_failed(rc)) {
+                LOG(ERROR) << "LZ4F_compressEnd failed: " << lz4_error(rc);
                 return EncodeResult::Error;
             }
 
@@ -378,13 +419,30 @@ struct LZ4Encoder final : public Encoder {
     }
 
   private:
+    __unsafe static size_t CompressBound(size_t size) { return LZ4F_compressBound(size, nullptr); }
+    __unsafe static size_t Update(LZ4F_cctx* state, std::span<const char> in,
+                                  std::span<char> out) {
+        return LZ4F_compressUpdate(state, out.data(), out.size(), in.data(), in.size(),
+                                   nullptr);
+    }
+    __unsafe static size_t End(LZ4F_cctx* state, std::span<char> out) {
+        return LZ4F_compressEnd(state, out.data(), out.size(), nullptr);
+    }
+
     bool lz4_finalized_ = false;
     std::unique_ptr<LZ4F_cctx, LZ4F_errorCode_t (*)(LZ4F_cctx*)> encoder_;
     IOVector output_buffer_;
 };
 
+__unsafe inline std::string zstd_error(size_t rc) {
+    return ZSTD_getErrorName(rc);
+}
+__unsafe inline bool zstd_failed(size_t rc) {
+    return ZSTD_isError(rc);
+}
+
 struct ZstdDecoder final : public Decoder {
-    explicit ZstdDecoder(std::span<char> output_buffer)
+    __unsafe explicit ZstdDecoder(std::span<char> output_buffer)
         : Decoder(output_buffer), decoder_(ZSTD_createDStream(), ZSTD_freeDStream) {
         if (!decoder_) {
             LOG(FATAL) << "failed to initialize Zstd decompression context";
@@ -392,25 +450,14 @@ struct ZstdDecoder final : public Decoder {
     }
 
     DecodeResult Decode(std::span<char>* output) final {
-        ZSTD_inBuffer in;
-        in.src = input_buffer_.front_data();
-        in.size = input_buffer_.front_size();
-        in.pos = 0;
-
-        ZSTD_outBuffer out;
-        out.dst = output_buffer_.data();
-        // The standard specifies size() as returning size_t, but our current version of
-        // libc++ returns a signed value instead.
-        out.size = static_cast<size_t>(output_buffer_.size());
-        out.pos = 0;
-
-        size_t rc = ZSTD_decompressStream(decoder_.get(), &out, &in);
-        if (ZSTD_isError(rc)) {
-            LOG(ERROR) << "ZSTD_decompressStream failed: " << ZSTD_getErrorName(rc);
+        const CodecStep step = Step(decoder_.get(), input_buffer_.front(), output_buffer_.bytes());
+        const size_t rc = step.result;
+        if (zstd_failed(rc)) {
+            LOG(ERROR) << "ZSTD_decompressStream failed: " << zstd_error(rc);
             return DecodeResult::Error;
         }
 
-        input_buffer_.drop_front(in.pos);
+        input_buffer_.drop_front(step.consumed);
         if (rc == 0) {
             if (!input_buffer_.empty()) {
                 LOG(ERROR) << "Zstd stream hit end before reading all data";
@@ -419,7 +466,7 @@ struct ZstdDecoder final : public Decoder {
             zstd_done_ = true;
         }
 
-        *output = std::span<char>(output_buffer_.data(), out.pos);
+        output_buffer_.set_front(output, step.produced);
 
         if (finished_) {
             return input_buffer_.empty() && zstd_done_ ? DecodeResult::Done
@@ -429,12 +476,20 @@ struct ZstdDecoder final : public Decoder {
     }
 
   private:
+    __unsafe static CodecStep Step(ZSTD_DStream* state, std::span<const char> in_bytes,
+                                    std::span<char> out_bytes) {
+        ZSTD_inBuffer in{in_bytes.data(), in_bytes.size(), 0};
+        ZSTD_outBuffer out{out_bytes.data(), out_bytes.size(), 0};
+        size_t rc = ZSTD_decompressStream(state, &out, &in);
+        return {rc, in.pos, out.pos};
+    }
+
     bool zstd_done_ = false;
     std::unique_ptr<ZSTD_DStream, size_t (*)(ZSTD_DStream*)> decoder_;
 };
 
 struct ZstdEncoder final : public Encoder {
-    explicit ZstdEncoder(size_t output_block_size)
+    __unsafe explicit ZstdEncoder(size_t output_block_size)
         : Encoder(output_block_size), encoder_(ZSTD_createCStream(), ZSTD_freeCStream) {
         if (!encoder_) {
             LOG(FATAL) << "failed to initialize Zstd compression context";
@@ -443,27 +498,18 @@ struct ZstdEncoder final : public Encoder {
     }
 
     EncodeResult Encode(Block* output) final {
-        ZSTD_inBuffer in;
-        in.src = input_buffer_.front_data();
-        in.size = input_buffer_.front_size();
-        in.pos = 0;
-
         output->resize(output_block_size_);
 
-        ZSTD_outBuffer out;
-        out.dst = output->data();
-        out.size = static_cast<size_t>(output->size());
-        out.pos = 0;
-
-        ZSTD_EndDirective end_directive = finished_ ? ZSTD_e_end : ZSTD_e_continue;
-        size_t rc = ZSTD_compressStream2(encoder_.get(), &out, &in, end_directive);
-        if (ZSTD_isError(rc)) {
-            LOG(ERROR) << "ZSTD_compressStream2 failed: " << ZSTD_getErrorName(rc);
+        const CodecStep step =
+                Step(encoder_.get(), finished_, input_buffer_.front(), output->bytes());
+        const size_t rc = step.result;
+        if (zstd_failed(rc)) {
+            LOG(ERROR) << "ZSTD_compressStream2 failed: " << zstd_error(rc);
             return EncodeResult::Error;
         }
 
-        input_buffer_.drop_front(in.pos);
-        output->resize(out.pos);
+        input_buffer_.drop_front(step.consumed);
+        output->resize(step.produced);
 
         if (rc == 0) {
             // Zstd finished flushing its data.
@@ -482,5 +528,14 @@ struct ZstdEncoder final : public Encoder {
     }
 
   private:
+    __unsafe static CodecStep Step(ZSTD_CStream* state, bool finish, std::span<const char> in_bytes,
+                                    std::span<char> out_bytes) {
+        ZSTD_inBuffer in{in_bytes.data(), in_bytes.size(), 0};
+        ZSTD_outBuffer out{out_bytes.data(), out_bytes.size(), 0};
+        size_t rc = ZSTD_compressStream2(state, &out, &in,
+                                         finish ? ZSTD_e_end : ZSTD_e_continue);
+        return {rc, in.pos, out.pos};
+    }
+
     std::unique_ptr<ZSTD_CStream, size_t (*)(ZSTD_CStream*)> encoder_;
 };

@@ -43,7 +43,8 @@ class APacketReader {
   private:
     void add_packet(std::unique_ptr<apacket> packet);
     Block header_{sizeof(amessage)};
-    std::unique_ptr<apacket> packet_;
+    // The packet whose payload is still coming in, if any.
+    std::unique_ptr<apacket> ADB_NULLABLE packet_;
 
     // We keep packets in this internal vector. It is empty after a `get_packets` call.
     std::vector<std::unique_ptr<apacket>> packets_;

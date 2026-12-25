@@ -19,9 +19,30 @@
 
 #include "adb_trace.h"
 
-#include <fmt/format.h>
+#include <android-base/stringprintf.h>
 
-#include <algorithm>
+std::string IPv6Address::to_string() const {
+    std::string result;
+    result.reserve(39);
+
+    for (size_t i = 0; i < 16; i += 2) {
+        uint16_t word = (static_cast<uint16_t>(bytes[i]) << 8) | bytes[i + 1];
+        result += android::base::StringPrintf("%x", word);
+
+        if (i < 14) {
+            result += ":";
+        }
+    }
+    return result;
+}
+
+std::string ServiceInfo::v4_address_string() const {
+    if (!v4_address.has_value()) {
+        return "";
+    }
+    const std::array<uint8_t, 4> b = v4_address->bytes;
+    return android::base::StringPrintf("%d.%d.%d.%d", b[0], b[1], b[2], b[3]);
+}
 
 std::ostream& operator<<(std::ostream& os, const ServiceInfo& info) {
     os << info.instance << "." << info.service << ":" << info.port << "";
@@ -30,17 +51,12 @@ std::ostream& operator<<(std::ostream& os, const ServiceInfo& info) {
 
 // Parse a key/value from a TXT record. Format expected is "key=value"
 std::tuple<bool, std::string, std::string> ServiceInfo::ParseTxtKeyValue(const std::string& kv) {
-    auto split_loc = std::ranges::find(kv, static_cast<uint8_t>('='));
-    if (split_loc == kv.end()) {
-        return {false, "", ""};
+    const size_t split = kv.find('=');
+    if (split == kv.npos) {
+        return {false, std::string(), std::string()};
     }
-    std::string key;
-    std::string value;
-
-    key.assign(kv.begin(), split_loc);
-    if (split_loc + 1 != kv.end()) {
-        value.assign(split_loc + 1, kv.end());
-    }
+    std::string key = kv.substr(0, split);
+    std::string value = kv.substr(split + 1);
 
     if (key.empty()) {
         return {false, key, value};
@@ -64,28 +80,26 @@ std::unordered_map<std::string, std::string> ServiceInfo::ParseTxt(
 }
 
 namespace mdns {
-DiscoveredServices discovered_services [[clang::no_destroy]];
-
 static std::string fq_name(const ServiceInfo& si) {
-    return fmt::format("{}.{}", si.instance, si.service);
+    return si.instance + "." + si.service;
 }
 
-void DiscoveredServices::ServiceCreated(const ServiceInfo& service_info) {
-    std::lock_guard lock(services_mutex_);
-    DLOG(MDNS) << "Service created " << service_info;
-    services_[fq_name(service_info)] = service_info;
+void ServiceTable::Set(ServiceInfo service_info) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string key = fq_name(service_info);
+    services_[key] = std::move(service_info);
 }
 
-bool DiscoveredServices::ServiceUpdated(const ServiceInfo& service_info) {
-    std::lock_guard lock(services_mutex_);
+bool ServiceTable::Update(ServiceInfo service_info) {
+    std::lock_guard<std::mutex> lock(mutex_);
 
-    const auto key = fq_name(service_info);
+    const std::string key = fq_name(service_info);
     if (!services_.contains(key)) {
-        services_[key] = service_info;
+        services_[key] = std::move(service_info);
         return true;
     }
 
-    auto& current_service = services_[key];
+    ServiceInfo current_service = services_[key];
     bool updated = false;
 
     if (service_info.v4_address.has_value() &&
@@ -94,10 +108,9 @@ bool DiscoveredServices::ServiceUpdated(const ServiceInfo& service_info) {
         updated = true;
     }
 
-    for (auto& new_address : service_info.v6_addresses) {
-        if (!current_service.v6_addresses.contains(new_address)) {
+    for (const IPv6Address& new_address : service_info.v6_addresses) {
+        if (current_service.v6_addresses.insert(new_address).second) {
             updated = true;
-            current_service.v6_addresses.insert(new_address);
         }
     }
 
@@ -107,47 +120,100 @@ bool DiscoveredServices::ServiceUpdated(const ServiceInfo& service_info) {
     }
 
     if (service_info.attributes != current_service.attributes) {
-        current_service.attributes = service_info.attributes;
+        current_service.attributes = std::move(service_info.attributes);
         updated = true;
     }
 
     if (updated) {
+        services_[key] = std::move(current_service);
+    }
+    return updated;
+}
+
+void ServiceTable::Erase(std::string fq_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    services_.erase(fq_name);
+}
+
+std::optional<ServiceInfo> ServiceTable::Find(std::string fq_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!services_.contains(fq_name)) {
+        return std::nullopt;
+    }
+    return services_[fq_name];
+}
+
+std::vector<ServiceInfo> ServiceTable::All() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<ServiceInfo> all;
+    for (const auto& [_, value] : services_) {
+        all.push_back(value);
+    }
+    return all;
+}
+
+void DiscoveredServices::ServiceCreated(const ServiceInfo& service_info) {
+    DLOG(MDNS) << "Service created " << service_info;
+    services_.Set(service_info);
+}
+
+bool DiscoveredServices::ServiceUpdated(const ServiceInfo& service_info) {
+    const bool updated = services_.Update(service_info);
+    if (updated) {
         DLOG(MDNS) << "Service update " << service_info;
     }
-
     return updated;
 }
 
 void DiscoveredServices::ServiceDeleted(const ServiceInfo& service_info) {
-    std::lock_guard lock(services_mutex_);
     DLOG(MDNS) << "Service deleted " << service_info;
-    services_.erase(fq_name(service_info));
+    services_.Erase(fq_name(service_info));
 }
 
 std::optional<ServiceInfo> DiscoveredServices::FindInstance(const std::string& service,
                                                             const std::string& instance) {
-    std::lock_guard lock(services_mutex_);
-    std::string fully_qualified_name = fmt::format("{}.{}", instance, service);
-    if (!services_.contains(fully_qualified_name)) {
-        return {};
-    }
-    return services_[fully_qualified_name];
+    return services_.Find(instance + "." + service);
 }
 
 void DiscoveredServices::ForEachServiceNamed(
         const std::string& service_name, const std::function<void(const ServiceInfo&)>& callback) {
-    std::lock_guard lock(services_mutex_);
-    for (const auto& [_, value] : services_) {
-        if (value.service != service_name) {
-            continue;
+    for (const ServiceInfo& service : services_.All()) {
+        if (service.service == service_name) {
+            callback(service);
         }
-        callback(value);
     }
 }
+
 void DiscoveredServices::ForAllServices(const std::function<void(const ServiceInfo&)>& callback) {
-    std::lock_guard lock(services_mutex_);
-    for (const auto& [_, value] : services_) {
-        callback(value);
+    for (const ServiceInfo& service : services_.All()) {
+        callback(service);
     }
+}
+
+// The one DiscoveredServices. Leaked on purpose, so that exit() does not run its destructor while
+// the mdns thread uses it.
+class __unsafe TheDiscoveredServices {
+  public:
+    __unsafe static DiscoveredServices& get() {
+        static DiscoveredServices& services = *new DiscoveredServices();
+        return services;
+    }
+};
+
+void service_created
+(const ServiceInfo& info) {
+    TheDiscoveredServices::get().ServiceCreated(info);
+}
+bool service_updated(const ServiceInfo& info) {
+    return TheDiscoveredServices::get().ServiceUpdated(info);
+}
+void service_deleted(const ServiceInfo& info) {
+    TheDiscoveredServices::get().ServiceDeleted(info);
+}
+std::optional<ServiceInfo> find_service(const std::string& service, const std::string& instance) {
+    return TheDiscoveredServices::get().FindInstance(service, instance);
+}
+void for_all_services(const std::function<void(const ServiceInfo&)>& callback) {
+    TheDiscoveredServices::get().ForAllServices(callback);
 }
 }  // namespace mdns

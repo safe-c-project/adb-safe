@@ -20,6 +20,7 @@
 #include <functional>
 
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 
 constexpr char kShellServiceArgRaw[] = "raw";
 constexpr char kShellServiceArgPty[] = "pty";
@@ -32,5 +33,5 @@ constexpr char kMinadbdServicesExitFailure[] = "FAILFAIL";
 
 constexpr char kAutoSetupAdbOverWifiService[] = "auto-setup-adb-over-wifi:";
 
-unique_fd create_service_thread(const char* service_name, std::function<void(unique_fd)> func);
+__unsafe unique_fd create_service_thread(const char* service_name, std::function<void(unique_fd)> func);
 #endif  // SERVICES_H_

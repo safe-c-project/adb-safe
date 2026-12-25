@@ -21,26 +21,28 @@
 #include "adb.h"
 #include "transport.h"
 
+#include "safe_cxx.h"
+
 // USB host/client interface.
 
 struct usb_handle;
 
 void usb_init();
 void usb_cleanup();
-int usb_write(usb_handle* h, const void* data, int len);
-int usb_read(usb_handle* h, void* data, int len);
-int usb_close(usb_handle* h);
-void usb_reset(usb_handle* h);
-void usb_kick(usb_handle* h);
-size_t usb_get_max_packet_size(usb_handle*);
+__unsafe int usb_write(usb_handle* h, const void* data, int len);
+__unsafe int usb_read(usb_handle* h, void* data, int len);
+__unsafe int usb_close(usb_handle* h);
+__unsafe void usb_reset(usb_handle* h);
+__unsafe void usb_kick(usb_handle* h);
+__unsafe size_t usb_get_max_packet_size(usb_handle*);
 
 // USB device detection.
 bool is_adb_interface(int usb_class, int usb_subclass, int usb_protocol);
 
-bool is_libusb_enabled();
+__unsafe bool is_libusb_enabled();
 
 struct UsbConnection : public BlockingConnection {
-    explicit UsbConnection(usb_handle* handle) : handle_(handle) {}
+    __unsafe explicit UsbConnection(usb_handle* handle) : handle_(handle) {}
     ~UsbConnection();
 
     bool Read(apacket* packet) override final;
@@ -50,5 +52,5 @@ struct UsbConnection : public BlockingConnection {
     void Close() override final;
     virtual void Reset() override final;
 
-    usb_handle* handle_;
+    UncheckedPtr<usb_handle> handle_;
 };

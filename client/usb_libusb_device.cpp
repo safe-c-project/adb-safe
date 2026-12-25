@@ -150,6 +150,10 @@ bool LibUsbDevice::Read(apacket* packet) {
         packet->payload.resize(0);
         return true;
     }
+    if (packet->msg.data_length > MAX_PAYLOAD) {
+        DLOG(USB) << "LibUsbDevice::READ payload too large";
+        return false;
+    }
 
     packet->payload.resize(packet->msg.data_length);
     data_size = packet->msg.data_length;

@@ -27,7 +27,6 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <variant>
 #include <vector>
 
@@ -35,6 +34,7 @@
 #include <android-base/threads.h>
 
 #include "adb_unique_fd.h"
+#include "safe_cxx.h"
 
 // Events that may be observed
 #define FDE_READ 0x0001
@@ -47,39 +47,98 @@ struct fdevent;
 typedef void (*fd_func)(int fd, unsigned events, void *userdata);
 typedef void (*fd_func2)(struct fdevent* fde, unsigned events, void* userdata);
 
-void invoke_fde(struct fdevent* fde, unsigned events);
-std::string dump_fde(const fdevent* fde);
+std::string dump_fde(const fdevent& fde);
 
-struct fdevent_event {
-    fdevent* fde;
-    unsigned events;
-    fdevent_event(fdevent* pfde, unsigned ev) : fde(pfde), events(ev) {}
+// What an fdevent calls. The user data is an untyped pointer: whoever creates the fdevent promises
+// that it stays valid until the fdevent is destroyed.
+class ADB_OWNER FdeCallback {
+  public:
+    FdeCallback() = default;
+    FdeCallback(const FdeCallback&) = delete;
+    FdeCallback& operator=(const FdeCallback&) = delete;
+
+    __unsafe void set(std::variant<fd_func, fd_func2> func, void* arg) {
+        func_ = func;
+        arg_ = arg;
+    }
+    // The callback may destroy |fde|, and this object with it.
+    __unsafe void call(fdevent* fde, int fd, unsigned events) const {
+        if (auto f = std::get_if<fd_func>(&func_)) {
+            (*f)(fd, events, arg_);
+        } else if (auto f = std::get_if<fd_func2>(&func_)) {
+            (*f)(fde, events, arg_);
+        }
+    }
+
+  private:
+    std::variant<fd_func, fd_func2> func_;
+    void* arg_ = nullptr;
 };
 
 struct fdevent final {
-    uint64_t id;
+    fdevent() = default;
+    fdevent(const fdevent&) = delete;
+    fdevent& operator=(const fdevent&) = delete;
+
+    uint64_t id = 0;
 
     unique_fd fd;
 
     uint16_t state = 0;
     std::optional<std::chrono::milliseconds> timeout;
-    std::chrono::steady_clock::time_point last_active;
+    std::chrono::steady_clock::time_point last_active{};
 
-    std::variant<fd_func, fd_func2> func;
-    void* arg = nullptr;
+    FdeCallback callback;
 };
+
+// An event that a poll returned. Names its fdevent by fd and id, not by address: an earlier handler
+// may have destroyed it, and a new one may live at the same address.
+struct fdevent_event {
+    int fd = -1;
+    uint64_t id = 0;
+    unsigned events = 0;
+    fdevent_event(const fdevent& fde, unsigned ev)
+        : fd(fde.fd.get()), id(fde.id), events(ev) {}
+};
+
+// The functions waiting to run on the looper. The one part of an fdevent_context that other
+// threads touch, so it has the lock.
+class ADB_OWNER RunQueue {
+  public:
+    __unsafe RunQueue() : state_(new State()) {}
+    __unsafe ~RunQueue() { delete state_; }
+    RunQueue(const RunQueue&) = delete;
+    RunQueue& operator=(const RunQueue&) = delete;
+
+    // Trusted: a std::function may hold anything, including state its caller keeps using. As
+    // before, whoever calls fdevent_run_on_looper answers for what the function captures.
+    __unsafe void push(std::function<void()> fn);
+    // The oldest function, or nullopt when there is none.
+    __unsafe std::optional<std::function<void()>> pop();
+
+  private:
+    struct __unsafe State {
+        std::mutex mutex;
+        std::deque<std::function<void()>> queue GUARDED_BY(mutex);
+    };
+    State* state_ = nullptr;
+};
+
 
 struct fdevent_context {
   public:
     virtual ~fdevent_context() = default;
 
     // Allocate and initialize a new fdevent object.
-    fdevent* Create(unique_fd fd, std::variant<fd_func, fd_func2> func, void* arg);
+    // Trusted: the result points into this context until Destroy, and |arg| must live as long.
+    __unsafe fdevent* Create(unique_fd fd, std::variant<fd_func, fd_func2> func,
+                             void* arg) ADB_LIFETIMEBOUND;
 
     // Deallocate an fdevent object, returning the file descriptor that was owned by it.
     // Note that this calls Set, which is a virtual method, so destructors that call this must be
     // final.
-    unique_fd Destroy(fdevent* fde);
+    // Trusted: every pointer to |fde| dangles afterwards.
+    __unsafe unique_fd Destroy(fdevent* fde);
 
   protected:
     virtual void Register(fdevent*) = 0;
@@ -98,12 +157,16 @@ struct fdevent_context {
     void SetTimeout(fdevent* fde, std::optional<std::chrono::milliseconds> timeout);
 
   protected:
+    // Calls the fdevent that |event| was for. False if it has been destroyed since. Trusted: the
+    // callback may destroy its fdevent and change the map; nothing here is used after it returns.
+    __unsafe bool Invoke(const fdevent_event& event);
+
     std::optional<std::chrono::milliseconds> CalculatePollDuration();
     void HandleEvents(const std::vector<fdevent_event>& events);
 
   private:
     // Run all pending functions enqueued via Run().
-    void FlushRunQueue() EXCLUDES(run_queue_mutex_);
+    void FlushRunQueue();
 
   public:
     // Loop until TerminateLoop is called, handling events.
@@ -134,34 +197,35 @@ struct fdevent_context {
 
   private:
     uint64_t fdevent_id_ = 0;
-    std::mutex run_queue_mutex_;
-    std::deque<std::function<void()>> run_queue_ GUARDED_BY(run_queue_mutex_);
-
-    std::set<fdevent*> fdevent_set_;
+    RunQueue run_queue_;
 };
 
 // Backwards compatibility shims that forward to the global fdevent_context.
-fdevent* fdevent_create(int fd, fd_func func, void* arg);
-fdevent* fdevent_create(int fd, fd_func2 func, void* arg);
+// Trusted: an fdevent* comes from fdevent_create and is good until fdevent_release or
+// fdevent_destroy, which the checker cannot follow through the global context.
+__unsafe UncheckedPtr<fdevent> fdevent_create(int fd, fd_func func,
+                                 void* arg);
+__unsafe UncheckedPtr<fdevent> fdevent_create(int fd, fd_func2 func,
+                                 void* arg);
 
-unique_fd fdevent_release(fdevent* fde);
-void fdevent_destroy(fdevent* fde);
+__unsafe unique_fd fdevent_release(fdevent* fde);
+__unsafe void fdevent_destroy(fdevent* fde);
 
-void fdevent_set(fdevent *fde, unsigned events);
-void fdevent_add(fdevent *fde, unsigned events);
-void fdevent_del(fdevent *fde, unsigned events);
-void fdevent_set_timeout(fdevent* fde, std::optional<std::chrono::milliseconds> timeout);
-void fdevent_loop();
+__unsafe void fdevent_set(fdevent *fde, unsigned events);
+__unsafe void fdevent_add(fdevent *fde, unsigned events);
+__unsafe void fdevent_del(fdevent *fde, unsigned events);
+__unsafe void fdevent_set_timeout(fdevent* fde, std::optional<std::chrono::milliseconds> timeout);
+__unsafe void fdevent_loop();
 
 // Queue an operation to run on the looper event thread.
-void fdevent_run_on_looper(std::function<void()> fn);
+__unsafe void fdevent_run_on_looper(std::function<void()> fn);
 
 // The following functions are used only for tests.
-void fdevent_terminate_loop();
-size_t fdevent_installed_count();
-void fdevent_reset();
+__unsafe void fdevent_terminate_loop();
+__unsafe size_t fdevent_installed_count();
+__unsafe void fdevent_reset();
 
-fdevent_context* fdevent_get_ambient();
+__unsafe UncheckedPtr<fdevent_context> fdevent_get_ambient();
 
 // We use macro so _FILE_ and _FUNCTION_ get the proper value if the check fails.
 

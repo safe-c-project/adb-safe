@@ -74,6 +74,15 @@ using namespace std::string_literals;
 
 DefaultStandardStreamsCallback DEFAULT_STANDARD_STREAMS_CALLBACK(nullptr, nullptr);
 
+int send_shell_command(const std::string& command, bool disable_shell_protocol) {
+    return send_shell_command(command, disable_shell_protocol, &DEFAULT_STANDARD_STREAMS_CALLBACK);
+}
+
+int read_and_dump(borrowed_fd fd, bool use_shell_protocol) {
+    return read_and_dump(fd, use_shell_protocol, &DEFAULT_STANDARD_STREAMS_CALLBACK);
+}
+
+
 static std::string product_file(const std::string& file) {
     const char* ANDROID_PRODUCT_OUT = getenv("ANDROID_PRODUCT_OUT");
     if (ANDROID_PRODUCT_OUT == nullptr) {
@@ -1461,9 +1470,9 @@ static int adb_connect_command_bidirectional(const std::string& command) {
     return 0;
 }
 
-const std::optional<FeatureSet>& adb_get_feature_set_or_die(void) {
+std::optional<FeatureSet> adb_get_feature_set_or_die(void) {
     std::string error;
-    const std::optional<FeatureSet>& features = adb_get_feature_set(&error);
+    std::optional<FeatureSet> features = adb_get_feature_set(&error);
     if (!features) {
         error_exit("%s", error.c_str());
     }
@@ -1617,7 +1626,7 @@ int adb_commandline(int argc, const char** argv) {
         } else if (!strcmp(argv[0], "-e")) {
             transport_type = kTransportLocal;
         } else if (!strcmp(argv[0], "-a")) {
-            gListenAll = true;
+            set_listen_all(true);
         } else if (!strncmp(argv[0], "-H", 2)) {
             if (argv[0][2] == '\0') {
                 if (argc < 2) error_exit("-H requires an argument");
