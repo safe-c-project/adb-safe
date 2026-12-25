@@ -21,6 +21,8 @@
 #include "adb.h"
 #include "adb_known_hosts.pb.h"
 
+#include "safe_cxx.h"
+
 void adb_wifi_pair_device(const std::string& host, const std::string& password,
                           std::string& response);
 
@@ -51,4 +53,4 @@ class KnownWifiHostsFile {
     adb::proto::AdbKnownHosts Load();
 };
 
-KnownWifiHostsFile& GetKnownWifiHostsFile();
+__unsafe KnownWifiHostsFile& GetKnownWifiHostsFile();

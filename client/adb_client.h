@@ -25,6 +25,8 @@
 #include "sysdeps.h"
 #include "transport.h"
 
+#include "safe_cxx.h"
+
 // Explicitly check the adb server version.
 // All of the commands below do this implicitly.
 // Only the first invocation of this function will check the server version.
@@ -32,13 +34,13 @@ bool adb_check_server_version(std::string* _Nonnull error);
 
 // Connect to adb, connect to the named service, and return a valid fd for
 // interacting with that service upon success or a negative number on failure.
-int adb_connect(std::string_view service, std::string* _Nonnull error);
+__unsafe int adb_connect(std::string_view service, std::string* _Nonnull error);
 
 // Same as above, except returning the TransportId for the service that we've connected to.
 // force_switch_device forces the function to attempt to select a device, even if the service
 // string appears to be a host: service (for use with host services that are device specific, like
 // forward).
-int adb_connect(TransportId* _Nullable id, std::string_view service, std::string* _Nonnull error,
+__unsafe int adb_connect(TransportId* _Nullable id, std::string_view service, std::string* _Nonnull error,
                 bool force_switch_device = false);
 
 // Kill the currently running adb server, if it exists.
@@ -80,7 +82,7 @@ bool adb_status(borrowed_fd fd, std::string* _Nonnull error);
 std::string format_host_command(const char* _Nonnull command);
 
 // Get the feature set of the current preferred transport.
-const std::optional<FeatureSet>& adb_get_feature_set(std::string* _Nullable error);
+__unsafe const std::optional<FeatureSet>& adb_get_feature_set(std::string* _Nullable error);
 
 #if defined(__linux__)
 // Get the path of a file containing the path to the server executable, if the socket spec set via

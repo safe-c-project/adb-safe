@@ -28,6 +28,8 @@
 #include "adb_unique_fd.h"
 #include "transport.h"
 
+#include "safe_cxx.h"
+
 // Callback used to handle the standard streams (stdout and stderr) sent by the
 // device's upon receiving a command.
 
@@ -199,10 +201,10 @@ bool copy_to_file(int inFd, int outFd);
 // Connects to the device "shell" service with |command| and prints the
 // resulting output.
 // if |callback| is non-null, stdout/stderr output will be handled by it.
-int send_shell_command(const std::string& command, bool disable_shell_protocol,
+__unsafe int send_shell_command(const std::string& command, bool disable_shell_protocol,
                        StandardStreamsCallbackInterface* callback);
 // The same, printed to stdout and stderr.
-int send_shell_command(const std::string& command, bool disable_shell_protocol = false);
+__unsafe int send_shell_command(const std::string& command, bool disable_shell_protocol = false);
 
 // Reads from |fd| and prints received data. If |use_shell_protocol| is true
 // this expects that incoming data will use the shell protocol, in which case

@@ -88,6 +88,8 @@ if(ADB_SAFE_CXX)
   file(REMOVE_RECURSE ${OVERLAY})
   file(COPY ${V}/libbase/include/android-base DESTINATION ${OVERLAY}/checked)
   file(COPY ${V}/core/include/cutils/sockets.h DESTINATION ${OVERLAY}/checked/cutils)
+  file(COPY ${V}/core/libutils/binder/include/utils/Unicode.h DESTINATION ${OVERLAY}/checked/utils)
+  file(COPY ${V}/core/diagnose_usb/include/diagnose_usb.h DESTINATION ${OVERLAY}/checked)
   file(MAKE_DIRECTORY ${OVERLAY}/system/android-base)
   file(RENAME ${OVERLAY}/checked/android-base/unique_fd.h ${OVERLAY}/system/android-base/unique_fd.h)
   execute_process(COMMAND patch -p1 -s -i ${CMAKE_CURRENT_SOURCE_DIR}/platform-headers.patch

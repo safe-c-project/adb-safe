@@ -21,6 +21,8 @@
 #include "adb.h"
 #include "transport.h"
 
+#include "safe_cxx.h"
+
 // USB host/client interface.
 
 struct usb_handle;
@@ -37,7 +39,7 @@ size_t usb_get_max_packet_size(usb_handle*);
 // USB device detection.
 bool is_adb_interface(int usb_class, int usb_subclass, int usb_protocol);
 
-bool is_libusb_enabled();
+__unsafe bool is_libusb_enabled();
 
 struct UsbConnection : public BlockingConnection {
     explicit UsbConnection(usb_handle* handle) : handle_(handle) {}

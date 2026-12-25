@@ -25,6 +25,8 @@
 #include <openssl/rsa.h>
 #include <openssl/stack.h>
 
+#include "safe_cxx.h"
+
 /* AUTH packets first argument */
 /* Request */
 #define ADB_AUTH_TOKEN         1
@@ -40,15 +42,15 @@ int adb_auth_keygen(const char* filename);
 int adb_auth_pubkey(const char* filename);
 std::string adb_auth_get_userkey();
 bssl::UniquePtr<EVP_PKEY> adb_auth_get_user_privkey();
-std::deque<std::shared_ptr<RSA>> adb_auth_get_private_keys();
+__unsafe std::deque<std::shared_ptr<RSA>> adb_auth_get_private_keys();
 
-void send_auth_response(const char* token, size_t token_size, atransport* t);
+__unsafe void send_auth_response(const char* token, size_t token_size, atransport* t);
 
-int adb_tls_set_certificate(SSL* ssl);
-void adb_auth_tls_handshake(atransport* t);
+__unsafe int adb_tls_set_certificate(SSL* ssl);
+__unsafe void adb_auth_tls_handshake(atransport* t);
 
 // Return the location where the host stores its keys
-std::string adb_auth_get_userkey_path();
+__unsafe std::string adb_auth_get_userkey_path();
 
 #else // !ADB_HOST
 

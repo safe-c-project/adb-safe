@@ -19,6 +19,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// A C API, so this cannot come from safe_cxx.h.
+#ifndef __SAFE_CXX__
+#define __unsafe
+#endif
+
 #if !defined(__INTRODUCED_IN)
 #define __INTRODUCED_IN(__api_level) /* nothing */
 #endif
@@ -53,7 +58,7 @@ typedef struct PairingAuthCtx PairingAuthCtx;
  * @return a new PairingAuthCtx server instance. Caller is responsible for
  *         destroying the context via #pairing_auth_destroy.
  */
-PairingAuthCtx* pairing_auth_server_new(const uint8_t* pswd, size_t len) __INTRODUCED_IN(30);
+__unsafe PairingAuthCtx* pairing_auth_server_new(const uint8_t* pswd, size_t len) __INTRODUCED_IN(30);
 
 /**
  * Creates a new PairingAuthCtx instance as the client.
@@ -64,14 +69,14 @@ PairingAuthCtx* pairing_auth_server_new(const uint8_t* pswd, size_t len) __INTRO
  * @return a new PairingAuthCtx client instance. Caller is responsible for
  *         destroying the context via #pairing_auth_destroy.
  */
-PairingAuthCtx* pairing_auth_client_new(const uint8_t* pswd, size_t len) __INTRODUCED_IN(30);
+__unsafe PairingAuthCtx* pairing_auth_client_new(const uint8_t* pswd, size_t len) __INTRODUCED_IN(30);
 
 /**
  * Destroys the PairingAuthCtx.
  *
  * @param ctx the PairingAuthCtx instance to destroy. Will abort if null.
  */
-void pairing_auth_destroy(PairingAuthCtx* ctx) __INTRODUCED_IN(30);
+__unsafe void pairing_auth_destroy(PairingAuthCtx* ctx) __INTRODUCED_IN(30);
 
 /**
  * Returns the exact size of the SPAKE2 msg.
@@ -82,7 +87,7 @@ void pairing_auth_destroy(PairingAuthCtx* ctx) __INTRODUCED_IN(30);
  * @param ctx the PairingAuthCtx instance. Will abort if null.
  * @return the size of the SPAKE2 message in bytes. This is guaranteed to be > 0.
  */
-size_t pairing_auth_msg_size(PairingAuthCtx* ctx) __INTRODUCED_IN(30);
+__unsafe size_t pairing_auth_msg_size(PairingAuthCtx* ctx) __INTRODUCED_IN(30);
 
 /**
  * Writes the SPAKE2 message to exchange with the other party to |out_buf|.
@@ -96,7 +101,7 @@ size_t pairing_auth_msg_size(PairingAuthCtx* ctx) __INTRODUCED_IN(30);
  *                be have at least #pairing_auth_msg_size size. Will abort if
  *                out_buf is null.
  */
-void pairing_auth_get_spake2_msg(PairingAuthCtx* ctx, uint8_t* out_buf) __INTRODUCED_IN(30);
+__unsafe void pairing_auth_get_spake2_msg(PairingAuthCtx* ctx, uint8_t* out_buf) __INTRODUCED_IN(30);
 
 /**
  * Processes the peer's |their_msg| and attempts to initialize the cipher for
@@ -116,7 +121,7 @@ void pairing_auth_get_spake2_msg(PairingAuthCtx* ctx, uint8_t* out_buf) __INTROD
  *         https: *commondatastorage.googleapis.com/chromium-boringssl-docs/curve25519.h.html#SPAKE2
  *         for more details on the SPAKE2 protocol.
  */
-bool pairing_auth_init_cipher(PairingAuthCtx* ctx, const uint8_t* their_msg, size_t msg_len)
+__unsafe bool pairing_auth_init_cipher(PairingAuthCtx* ctx, const uint8_t* their_msg, size_t msg_len)
         __INTRODUCED_IN(30);
 
 /**
@@ -130,7 +135,7 @@ bool pairing_auth_init_cipher(PairingAuthCtx* ctx, const uint8_t* their_msg, siz
  * @return the minimum buffer size, in bytes, to hold an encrypted message of size len. See
  * #pairing_auth_encrypt for usage.
  */
-size_t pairing_auth_safe_encrypted_size(PairingAuthCtx* ctx, size_t len) __INTRODUCED_IN(30);
+__unsafe size_t pairing_auth_safe_encrypted_size(PairingAuthCtx* ctx, size_t len) __INTRODUCED_IN(30);
 
 /**
  * Encrypts input data and writes the encrypted data into a user-provided buffer.
@@ -146,7 +151,7 @@ size_t pairing_auth_safe_encrypted_size(PairingAuthCtx* ctx, size_t len) __INTRO
  * @return true if all the data was encrypted and written to outbuf, false
  *         otherwise.
  */
-bool pairing_auth_encrypt(PairingAuthCtx* ctx, const uint8_t* inbuf, size_t inlen, uint8_t* outbuf,
+__unsafe bool pairing_auth_encrypt(PairingAuthCtx* ctx, const uint8_t* inbuf, size_t inlen, uint8_t* outbuf,
                           size_t* outlen) __INTRODUCED_IN(30);
 
 /**
@@ -161,7 +166,7 @@ bool pairing_auth_encrypt(PairingAuthCtx* ctx, const uint8_t* inbuf, size_t inle
  * @return the minimum buffer size, in bytes, to hold a decrypted message of size len. See
  *         #pairing_auth_decrypt for usage.
  */
-size_t pairing_auth_safe_decrypted_size(PairingAuthCtx* ctx, const uint8_t* buf, size_t len)
+__unsafe size_t pairing_auth_safe_decrypted_size(PairingAuthCtx* ctx, const uint8_t* buf, size_t len)
         __INTRODUCED_IN(30);
 
 /**
@@ -179,7 +184,7 @@ size_t pairing_auth_safe_decrypted_size(PairingAuthCtx* ctx, const uint8_t* buf,
  * @return true if all the data was decrypted and written to outbuf, false
  *         otherwise.
  */
-bool pairing_auth_decrypt(PairingAuthCtx* ctx, const uint8_t* inbuf, size_t inlen, uint8_t* outbuf,
+__unsafe bool pairing_auth_decrypt(PairingAuthCtx* ctx, const uint8_t* inbuf, size_t inlen, uint8_t* outbuf,
                           size_t* outlen) __INTRODUCED_IN(30);
 
 #ifdef __cplusplus

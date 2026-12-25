@@ -92,11 +92,11 @@ bool adb_trace_is_on(AdbTrace tag, android::base::LogSeverity severity);
 extern int adb_trace_mask;
 extern android::base::LogSeverity adb_trace_severity[NUM_TRACES];
 #endif
-void adb_trace_init(char**);
+__unsafe void adb_trace_init(char**);
 // TODO this method is only used for keygen command. We should output the key
 // differently and remove this method.
-void adb_trace_enable(AdbTrace trace_tag,
+__unsafe void adb_trace_enable(AdbTrace trace_tag,
                       android::base::LogSeverity severity = android::base::DEBUG);
-std::string get_trace_setting();
+__unsafe std::string get_trace_setting();
 
 #endif /* __ADB_TRACE_H */

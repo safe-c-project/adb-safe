@@ -462,3 +462,49 @@
    /* implicit */ borrowed_fd(int fd) : fd_(fd) {}  // NOLINT
    template <typename T>
    /* implicit */ borrowed_fd(const unique_fd_impl<T>& ufd) : fd_(ufd.get()) {}  // NOLINT
+--- a/checked/diagnose_usb.h
++++ b/checked/diagnose_usb.h
+@@ -21,7 +21,7 @@
+ 
+ // USB permission error help text. The short version will be one line, long may be multi-line.
+ // Returns a string message to print, or an empty string if no problems could be found.
+-std::string UsbNoPermissionsShortHelpText();
+-std::string UsbNoPermissionsLongHelpText();
++ADB_UNSAFE std::string UsbNoPermissionsShortHelpText();
++ADB_UNSAFE std::string UsbNoPermissionsLongHelpText();
+ 
+ #endif
+--- a/checked/utils/Unicode.h
++++ b/checked/utils/Unicode.h
+@@ -20,6 +20,14 @@
+ #include <sys/types.h>
+ #include <stdint.h>
+ 
++#ifndef ADB_UNSAFE
++#ifdef __SAFE_CXX__
++#define ADB_UNSAFE __unsafe
++#else
++#define ADB_UNSAFE
++#endif
++#endif
++
+ extern "C" {
+ 
+ // Standard string functions on char16_t strings.
+@@ -96,14 +104,14 @@
+ /**
+  * Returns the UTF-8 length of UTF-16 string "src".
+  */
+-ssize_t utf16_to_utf8_length(const char16_t *src, size_t src_len);
++ADB_UNSAFE ssize_t utf16_to_utf8_length(const char16_t *src, size_t src_len);
+ 
+ /**
+  * Converts a UTF-16 string to UTF-8. The destination buffer must be large
+  * enough to fit the UTF-16 as measured by utf16_to_utf8_length with an added
+  * NUL terminator.
+  */
+-void utf16_to_utf8(const char16_t* src, size_t src_len, char* dst, size_t dst_len);
++ADB_UNSAFE void utf16_to_utf8(const char16_t* src, size_t src_len, char* dst, size_t dst_len);
+ 
+ /**
+  * Returns the UTF-16 length of UTF-8 string "src". Returns -1 in case

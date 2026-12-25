@@ -23,6 +23,8 @@
 #include <string>
 #include <utility>
 
+#include "safe_cxx.h"
+
 class AdbUsbConnection;
 
 class AdbUsbNative {
@@ -72,7 +74,7 @@ class AdbUsbConnection : public BlockingConnection {
 };
 
 namespace libadbusbconnection {
-bool is_enabled();
+__unsafe bool is_enabled();
 void init();
 void cleanup();
 bool is_known_device(const std::string& serial);

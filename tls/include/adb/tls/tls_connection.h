@@ -27,6 +27,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include "safe_cxx.h"
+
 namespace adb {
 namespace tls {
 
@@ -111,7 +113,7 @@ class TlsConnection {
 
     // Create a new TlsConnection instance. |cert| and |priv_key| cannot be
     // empty.
-    static std::unique_ptr<TlsConnection> Create(Role role, std::string_view cert,
+    __unsafe static std::unique_ptr<TlsConnection> Create(Role role, std::string_view cert,
                                                  std::string_view priv_key,
                                                  android::base::borrowed_fd fd);
 

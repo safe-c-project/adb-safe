@@ -559,7 +559,7 @@ void kick_all_transports_by_auth_key(std::string_view auth_key);
 void register_transport(atransport* transport);
 
 #if ADB_HOST
-void init_usb_transport(atransport* t, usb_handle* usb);
+__unsafe void init_usb_transport(atransport* t, usb_handle* usb);
 
 void register_libusb_transport(std::shared_ptr<Connection> connection, const char* transport_name,
                                const char* devpath, unsigned writable);
@@ -570,7 +570,7 @@ void register_usb_transport(usb_handle* h, const char* serial, const char* devpa
 // This should only be used for transports with connection_state == kCsNoPerm.
 void unregister_usb_transport(usb_handle* usb);
 
-bool connect_emulator(int port);
+__unsafe bool connect_emulator(int port);
 int connect_emulator_arbitrary_ports(int console_port, int adb_port, std::string* error);
 /* Connect to a network address and register it as a device */
 void connect_device(const std::string& address, std::string* response);
@@ -578,7 +578,7 @@ void connect_device(const std::string& address, std::string* response);
 #endif
 
 /* initialize a transport object's func pointers and state */
-int init_socket_transport(atransport* t, unique_fd fd, int port, bool is_emulator);
+__unsafe int init_socket_transport(atransport* t, unique_fd fd, int port, bool is_emulator);
 
 // Cause new transports to be init'd and added to the list.
 // The transport name uniquely identify a transport. An attempt to register a transport with a name
